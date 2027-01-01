@@ -301,6 +301,7 @@ export class LineRuntime {
       size: Number(note.size ?? 1) * sizeY,
       sizeY,
       alpha: (Number(note.alpha ?? 255) / 255) * this.controls.alpha.value(distance),
+      rotation: Number(note.rotation ?? 0),
       skew: isHold ? 0 : Number(note.positionX) * this.controls.skew.value(distance),
       showHead: !activeHold,
       above: side > 0,

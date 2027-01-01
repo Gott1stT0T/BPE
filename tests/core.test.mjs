@@ -13,7 +13,10 @@ import { EventTrack, SpeedIntegral, LineRuntime, SceneRuntime } from '../src/cor
 import { diagnoseChart, diagnosticSummary } from '../src/core/diagnostics.js';
 import { writeZip, readZip, inspectZip, crc32 } from '../src/core/zip.js';
 import { deflateRawSync } from 'node:zlib';
+import { readFileSync } from 'node:fs';
 import { createDemoChart } from '../src/demo/demo-chart.js';
+import { parseNoteSkinArchive, parseNoteSkinInfo } from '../src/core/note-skin.js';
+import { detectBpmFromSamples } from '../src/core/bpm-detect.js';
 
 const close = (actual, expected, epsilon = 1e-6) => assert.ok(Math.abs(actual - expected) <= epsilon, `${actual} !≈ ${expected}`);
 
@@ -270,6 +273,81 @@ test('the demo chart is valid and has a clean diagnostic report', () => {
   assert.ok(stats.notes >= 200);
   assert.ok(stats.holds > 10);
   assert.equal(diagnoseChart(chart).length, 0);
+});
+
+test('note rotation defaults and survives normalization and export', () => {
+  const note = createNote(1, 2, 20);
+  assert.equal(note.rotation, 0);
+  note.rotation = 27.5;
+  const chart = createChart('Rotation');
+  const line = createLine('L');
+  line.notes.push(note);
+  chart.judgeLineList.push(line);
+  const normalized = normalizeChart(chart);
+  assert.equal(normalized.judgeLineList[1].notes[0].rotation, 27.5);
+  const exported = cleanForExport(normalized);
+  assert.equal(exported.judgeLineList[1].notes[0].rotation, 27.5);
+});
+
+test('private timeline flags never leak into exported charts', () => {
+  const chart = createChart('Flags');
+  const line = createLine('L');
+  line._pinned = true;
+  const event = createEvent(1, 2, 0, 4);
+  event._blockStart = true;
+  line.eventLayers[0].moveXEvents.push(event);
+  chart.judgeLineList.push(line);
+  const exported = cleanForExport(normalizeChart(chart));
+  assert.equal(exported.judgeLineList[1]._pinned, undefined);
+  assert.equal(exported.judgeLineList[1].eventLayers[0].moveXEvents[0]._blockStart, undefined);
+});
+
+test('Phira note pack metadata and required images are parsed', () => {
+  const meta = parseNoteSkinInfo('name: "Demo Pack"\nauthor: BPE\nholdAtlas: [48, 32]\nhitFx: [5, 6]\nhideParticles: true\n');
+  assert.equal(meta.name, 'Demo Pack');
+  assert.equal(meta.author, 'BPE');
+  assert.deepEqual(meta.holdAtlas, [48, 32]);
+  assert.deepEqual(meta.hitFx, [5, 6]);
+  assert.equal(meta.hideParticles, true);
+  const bytes = new Uint8Array([137, 80, 78, 71]);
+  const files = new Map([
+    ['click.png', bytes], ['drag.png', bytes], ['flick.png', bytes], ['hold.png', bytes],
+    ['info.yml', new TextEncoder().encode('name: Map Pack\nholdAtlas: [80, 80]\n')],
+  ]);
+  const parsed = parseNoteSkinArchive(files, 'map-pack.zip');
+  assert.equal(parsed.meta.name, 'Map Pack');
+  assert.deepEqual(parsed.meta.holdAtlas, [80, 80]);
+  assert.deepEqual(parsed.images.clickMh, parsed.images.click);
+  assert.ok(parsed.images.hold.bytes.length > 0);
+  assert.throws(() => parseNoteSkinArchive(new Map([['click.png', bytes]]), 'bad.zip'), /缺少必要图片/);
+});
+
+test('the bundled sample note pack imports through the real ZIP reader', async () => {
+  const buffer = readFileSync('assets/note-packs/bpe-neon-sample.zip');
+  const files = await readZip(buffer);
+  const parsed = parseNoteSkinArchive(files, 'bpe-neon-sample.zip');
+  assert.equal(parsed.meta.name, 'BPE Neon Sample');
+  assert.deepEqual(parsed.meta.holdAtlas, [80, 80]);
+  assert.deepEqual(parsed.meta.hitFx, [4, 4]);
+  assert.ok(parsed.images.click && parsed.images.clickMh && parsed.images.hitFx);
+});
+
+test('BPM detection finds synthetic click tracks', () => {
+  const sampleRate = 44100;
+  const seconds = 10;
+  const samples = new Float32Array(sampleRate * seconds);
+  for (let time = 0; time < seconds; time += 0.5) {
+    const start = Math.floor(time * sampleRate);
+    const length = Math.floor(sampleRate * 0.045);
+    for (let index = 0; index < length && start + index < samples.length; index += 1) {
+      const x = index / sampleRate;
+      samples[start + index] += Math.sin(2 * Math.PI * (110 + 180 * Math.exp(-x * 40)) * x) * Math.exp(-x * 85) * 0.9;
+      samples[start + index] += Math.sin(index * 0.73) * Math.exp(-x * 250) * 0.2;
+    }
+  }
+  const result = detectBpmFromSamples(samples, sampleRate);
+  assert.ok(Math.abs(result.bpm - 120) <= 0.5, `detected ${result.bpm}`);
+  assert.ok(result.confidence > 0.5);
 });
 
 test('chart end uses the slowest line factor', () => {

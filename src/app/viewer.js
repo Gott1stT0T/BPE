@@ -2,7 +2,7 @@
 // evaluates it and owns pointer interactions: picking, note dragging, marquee
 // selection, note placement, pan and zoom.
 
-import { NOTE_COLORS, NOTE_LABELS, beatValue } from '../core/model.js';
+import { NOTE_COLORS, NOTE_LABELS, beatValue, fromNumber } from '../core/model.js';
 
 const TAU = Math.PI * 2;
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
@@ -227,12 +227,26 @@ export class Viewer {
         type: 'note', pointerId: event.pointerId, noteId: hit.noteId, lineId: hit.lineId,
         lineIndex: hit.lineIndex, before, moved: false, startX: event.clientX, startY: event.clientY,
         startPositionX: hit.note.positionX,
+        startBeat: app.lineBeatAtTime(app.chart.judgeLineList[hit.lineIndex], app.currentTime),
+        startDuration: Math.max(0, beatValue(hit.note.endTime) - beatValue(hit.note.startTime)),
       };
+      this.canvas.classList.add('is-dragging');
       return;
     }
     if (hit?.type === 'line') {
       app.selectLine(hit.lineId, { preserveNotes: event.shiftKey });
-      this.drag = null;
+      const line = app.chart.judgeLineList[hit.lineIndex];
+      if (!line || line._locked) {
+        this.drag = null;
+        return;
+      }
+      const before = app.beginChartDrag();
+      this.drag = {
+        type: 'line', pointerId: event.pointerId, lineId: hit.lineId, lineIndex: hit.lineIndex,
+        before, moved: false, startX: event.clientX, startY: event.clientY,
+        lastLocalX: 0, lastLocalY: 0, pinned: Boolean(line._pinned),
+      };
+      this.canvas.classList.add('is-dragging');
       return;
     }
     // Empty space: marquee selection of notes.
@@ -275,10 +289,55 @@ export class Viewer {
       const layout = this.getLayout();
       const local = this.noteLocalFromScreen({ lineIndex: ref.lineIndex }, event.clientX, event.clientY, layout);
       if (!local) return;
-      // Keep the horizontal position in line-local coordinates. This matches
-      // the game's authoring space and survives line rotation and pan.
+      // Position X and time are both line-local: horizontal drag changes X,
+      // vertical drag solves the note's future hit beat from the line's speed
+      // integral, so the note follows the pointer in the composition.
       ref.note.positionX = clamp(local.h, -2000, 2000);
+      if (Math.abs(deltaY) > 2) {
+        const runtime = this.app.scene.lines[ref.lineIndex];
+        const line = ref.line;
+        if (runtime) {
+          const targetFloor = runtime.floor(this.app.currentTime) + Math.abs(local.v);
+          let beat = this.app.findBeatForFloor(ref.lineIndex, targetFloor, this.app.currentTime);
+          beat = Math.max(drag.startBeat, this.app.snapLocalBeat(line, beat));
+          ref.note.startTime = fromNumber(beat);
+          if (Number(ref.note.type) === 2) {
+            ref.note.endTime = fromNumber(beat + Math.max(1e-4, drag.startDuration));
+          }
+          ref.note.above = local.v >= 0 ? 1 : 2;
+        }
+      }
       this.app.liveChartChange(ref.line._id);
+      this.app.invalidateViewer();
+      return;
+    }
+    if (drag.type === 'line') {
+      const deltaX = event.clientX - drag.startX;
+      const deltaY = event.clientY - drag.startY;
+      if (!drag.moved && Math.hypot(deltaX, deltaY) < 3) return;
+      drag.moved = true;
+      const line = this.app.chart.judgeLineList[drag.lineIndex];
+      if (!line) return;
+      const layout = this.getLayout();
+      const positionScale = layout.positionScale;
+      const unitsX = deltaX / layout.scale / positionScale.x;
+      const unitsY = -deltaY / layout.scale / positionScale.y;
+      const parentIndex = Number(line.father ?? -1);
+      let parentRotation = 0;
+      if (Number.isInteger(parentIndex) && parentIndex >= 0) {
+        const parentState = this.states?.[parentIndex];
+        parentRotation = Number(parentState?.rotation) || 0;
+      }
+      const theta = parentRotation * Math.PI / 180;
+      const cos = Math.cos(theta);
+      const sin = Math.sin(theta);
+      const localX = unitsX * cos - unitsY * sin;
+      const localY = unitsX * sin + unitsY * cos;
+      this.app.adjustLineDragAxis(drag.lineId, 'moveXEvents', localX - drag.lastLocalX);
+      this.app.adjustLineDragAxis(drag.lineId, 'moveYEvents', localY - drag.lastLocalY);
+      drag.lastLocalX = localX;
+      drag.lastLocalY = localY;
+      this.app.liveChartChange(line._id);
       this.app.invalidateViewer();
     }
   }
@@ -310,11 +369,17 @@ export class Viewer {
       return;
     }
     if (drag.type === 'note') {
+      this.canvas.classList.remove('is-dragging');
       if (drag.moved && !cancelled) {
-        this.app.commitChartDrag('移动音符 X', drag.before, drag.lineId);
+        this.app.commitChartDrag('移动音符', drag.before, drag.lineId);
       } else {
         this.app.cancelChartDrag(drag.before, drag.lineId);
       }
+      this.app.invalidateViewer();
+    } else if (drag.type === 'line') {
+      this.canvas.classList.remove('is-dragging');
+      if (drag.moved && !cancelled) this.app.commitChartDrag('移动判定线', drag.before, drag.lineId);
+      else this.app.cancelChartDrag(drag.before, drag.lineId);
       this.app.invalidateViewer();
     }
   }
@@ -400,8 +465,9 @@ export class Viewer {
       const area = this.hitAreas[index];
       const dx = point.x - area.centerX;
       const dy = point.y - area.centerY;
-      const cos = Math.cos(area.angle);
-      const sin = Math.sin(area.angle);
+      const hitAngle = area.isHold ? area.angle : area.angle + (Number(area.rotation) || 0) * Math.PI / 180;
+      const cos = Math.cos(hitAngle);
+      const sin = Math.sin(hitAngle);
       const localX = (dx * cos + dy * sin) / area.scale;
       const localV = (dx * sin - dy * cos) / area.scale;
       const halfWidth = area.width / 2 + 8 / area.scale;
@@ -654,10 +720,21 @@ export class Viewer {
       const pos = runtime.noteState(entry, state, time, positionScale);
       if (pos.alpha <= 0.005 || Math.abs(pos.size) < 0.001) continue;
       const selected = this.app.selection.kind === 'notes' && this.app.selection.noteIds.has(note._id);
-      const highlight = !selected && this.noteHighlightCache?.has(note._id);
+      const multiHit = Boolean(this.noteHighlightCache?.has(note._id));
+      const highlight = !selected && multiHit;
       const type = Number(note.type);
+      const skinImages = this.app.media.noteSkin?.images;
+      const skinKey = type === 1 ? 'click' : type === 4 ? 'drag' : type === 3 ? 'flick' : type === 2 ? 'hold' : null;
+      let skinImage = skinKey ? skinImages?.[skinKey] : null;
+      if (multiHit && skinKey && skinImages?.[`${skinKey}Mh`]) skinImage = skinImages[`${skinKey}Mh`];
       const width = Math.max(8, 160 * pos.size * scale);
-      const height = Math.max(3, 13 * pos.sizeY * scale);
+      let height = Math.max(3, 13 * pos.sizeY * scale);
+      let hitHeight = 13 * pos.sizeY;
+      if (skinImage && type !== 2) {
+        const aspect = (skinImage.naturalHeight || 1) / Math.max(1, skinImage.naturalWidth || 1);
+        height = width * aspect;
+        hitHeight = 160 * pos.size * aspect;
+      }
       const localX = pos.x * scale;
       const localY = -pos.y * scale;
       const tailY = -pos.tail * scale;
@@ -669,7 +746,9 @@ export class Viewer {
       const noteLabel = NOTE_LABELS[type] ?? 'Note';
       ctx.save();
       ctx.globalAlpha = alpha;
-      if (type === 2) {
+      if (skinImage && type !== 2) {
+        this.drawSkinNote(ctx, note, skinImage, color, localX, localY, width, height, selected, highlight, pos, fake);
+      } else if (type === 2) {
         this.drawHoldNote(ctx, note, color, localX, localY, tailY, width, height, scale, selected, highlight, pos, fake);
       } else {
         this.drawTapNote(ctx, note, color, localX, localY, width, height, scale, selected, highlight, pos, fake, noteLabel);
@@ -682,8 +761,8 @@ export class Viewer {
         noteId: note._id, lineId: line._id, lineIndex, note, noteRef: { lineIndex, noteIndex: entry.index },
         centerX: centerHit.x, centerY: centerHit.y, angle, scale,
         localX: pos.x, localY: pos.y, tail: pos.tail,
-        width: 160 * pos.size, height: 13 * pos.sizeY,
-        isHold: type === 2, isFake: fake,
+        width: 160 * pos.size, height: hitHeight,
+        rotation: pos.rotation || 0, isHold: type === 2, isFake: fake,
       });
     }
     ctx.restore();
@@ -696,6 +775,7 @@ export class Viewer {
     ctx.save();
     ctx.translate(x, y);
     if (type === 3 && pos.above === false) ctx.scale(1, -1);
+    ctx.rotate(Number(note.rotation ?? 0) * Math.PI / 180);
     if (selected || highlight) {
       ctx.shadowColor = selected ? 'rgba(255,255,255,.95)' : 'rgba(47,210,184,.9)';
       ctx.shadowBlur = (selected ? 22 : 16) * Math.max(0.5, Math.min(1.6, scale));
@@ -764,13 +844,56 @@ export class Viewer {
     ctx.restore();
   }
 
+  drawSkinNote(ctx, note, image, color, x, y, width, height, selected, highlight, pos, fake) {
+    const type = Number(note.type);
+    ctx.save();
+    ctx.translate(x, y);
+    if (type === 3 && pos.above === false) ctx.scale(1, -1);
+    ctx.rotate(Number(note.rotation ?? 0) * Math.PI / 180);
+    if (selected || highlight) {
+      ctx.shadowColor = selected ? 'rgba(255,255,255,.95)' : 'rgba(47,210,184,.9)';
+      ctx.shadowBlur = selected ? 22 : 16;
+    }
+    ctx.drawImage(image, -width / 2, -height / 2, width, height);
+    ctx.shadowBlur = 0;
+    if (selected) {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = Math.max(1.2, 1.6);
+      roundedRect(ctx, -width / 2 - 3, -height / 2 - 3, width + 6, height + 6, 6);
+      ctx.stroke();
+    }
+    if (fake) {
+      ctx.globalAlpha = 0.9;
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = rgba(color, 0.9);
+      ctx.lineWidth = 1;
+      roundedRect(ctx, -width / 2 - 2, -height / 2 - 2, width + 4, height + 4, 5);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+  }
+
   drawHoldNote(ctx, note, color, x, headY, tailY, width, height, scale, selected, highlight, pos, fake) {
+    const skin = this.app.media.noteSkin;
+    const holdImage = (this.noteHighlightCache?.has(note._id) ? skin?.images?.holdMh : null) ?? skin?.images?.hold ?? null;
     const accent = rgba(color, 1);
     const top = Math.min(headY, tailY);
     const bottom = Math.max(headY, tailY);
     const bodyHeight = Math.max(0, bottom - top - height * 0.25);
     ctx.save();
     ctx.translate(x, 0);
+    const rotation = Number(note.rotation ?? 0) * Math.PI / 180;
+    if (rotation) {
+      ctx.translate(0, headY);
+      ctx.rotate(rotation);
+      ctx.translate(0, -headY);
+    }
+    if (holdImage) {
+      this.drawHoldSkinNote(ctx, note, holdImage, headY, tailY, width, scale, selected, highlight, pos, fake);
+      ctx.restore();
+      return;
+    }
     if (bodyHeight > 0) {
       const bodyGradient = ctx.createLinearGradient(-width / 2, 0, width / 2, 0);
       bodyGradient.addColorStop(0, rgba(color, 0.05));
@@ -842,6 +965,97 @@ export class Viewer {
     ctx.restore();
   }
 
+  drawHoldSkinNote(ctx, note, image, headY, tailY, width, scale, selected, highlight, pos, fake) {
+    const skin = this.app.media.noteSkin;
+    if (!skin || !image) return;
+    const usingMh = Boolean(this.noteHighlightCache?.has(note._id) && skin.images?.holdMh && image === skin.images.holdMh);
+    const atlas = usingMh ? skin.meta.holdAtlasMH : skin.meta.holdAtlas;
+    const imageWidth = Math.max(1, image.naturalWidth || 1);
+    const imageHeight = Math.max(1, image.naturalHeight || 1);
+    const ratio = width / imageWidth;
+    const tailSource = clamp(Number(atlas?.[0]) || 0, 0, imageHeight);
+    const headSource = clamp(Number(atlas?.[1]) || 0, 0, imageHeight - tailSource);
+    const bodySource = Math.max(0, imageHeight - tailSource - headSource);
+    const tailHeight = tailSource * ratio;
+    const headHeight = headSource * ratio;
+    const above = pos.above !== false;
+    const near = headY;
+    const far = tailY;
+    let tailTop;
+    let headTop;
+    let bodyTop;
+    let bodyBottom;
+    if (above) {
+      tailTop = far;
+      headTop = near - headHeight;
+      bodyTop = far + tailHeight;
+      bodyBottom = near - headHeight;
+    } else {
+      tailTop = far - tailHeight;
+      headTop = near;
+      bodyTop = near + headHeight;
+      bodyBottom = far - tailHeight;
+    }
+    const totalTop = Math.min(headY, tailY);
+    const totalHeight = Math.abs(tailY - headY);
+    const drawPiece = (sourceY, sourceHeight, destTop, destHeight, flipVertical) => {
+      if (!(sourceHeight > 0) || !(destHeight > 0)) return;
+      ctx.save();
+      ctx.translate(0, destTop + destHeight / 2);
+      if (flipVertical) ctx.scale(1, -1);
+      ctx.drawImage(image, 0, sourceY, imageWidth, sourceHeight, -width / 2, -destHeight / 2, width, destHeight);
+      ctx.restore();
+    };
+    ctx.save();
+    if (selected || highlight) {
+      ctx.shadowColor = selected ? 'rgba(255,255,255,.95)' : 'rgba(47,210,184,.85)';
+      ctx.shadowBlur = selected ? 20 : 14;
+    } else {
+      ctx.shadowColor = 'rgba(47,210,184,.45)';
+      ctx.shadowBlur = 8;
+    }
+    if (bodySource > 0 && bodyBottom > bodyTop) {
+      if (skin.meta.holdRepeat) {
+        const tileHeight = Math.max(1, bodySource * ratio);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(-width / 2, bodyTop, width, bodyBottom - bodyTop);
+        ctx.clip();
+        for (let y = bodyTop; y < bodyBottom; y += tileHeight) {
+          drawPiece(tailSource, bodySource, y, tileHeight, !above);
+        }
+        ctx.restore();
+      } else {
+        drawPiece(tailSource, bodySource, bodyTop, bodyBottom - bodyTop, !above);
+      }
+    }
+    drawPiece(0, tailSource, tailTop, tailHeight, !above);
+    if (pos.showHead || skin.meta.holdKeepHead) {
+      drawPiece(imageHeight - headSource, headSource, headTop, headHeight, !above);
+    }
+    ctx.shadowBlur = 0;
+    if (selected) {
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = 'rgba(255,255,255,.95)';
+      ctx.lineWidth = Math.max(1.1, 1.4 * scale);
+      ctx.setLineDash([5 * scale, 4 * scale]);
+      roundedRect(ctx, -width / 2 - 3, totalTop - 3, width + 6, totalHeight + 6, 6);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    if (fake) {
+      ctx.globalAlpha = 0.9;
+      ctx.strokeStyle = 'rgba(220,230,250,.85)';
+      ctx.lineWidth = Math.max(1, scale);
+      ctx.setLineDash([4 * scale, 4 * scale]);
+      roundedRect(ctx, -width / 2 - 2, totalTop - 2, width + 4, totalHeight + 4, 5);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+    void note;
+  }
+
   computeSimultaneous(chart, tempo) {
     const times = new Map();
     for (const line of chart.judgeLineList ?? []) {
@@ -864,7 +1078,13 @@ export class Viewer {
   drawHitEffects(ctx, layout, chart, states, time, tempo, positionScale) {
     if (!this.app.prefs.showHitEffects) return;
     const scale = layout.scale;
-    const windowSeconds = 0.48;
+    const skin = this.app.media.noteSkin;
+    const fxImage = skin?.images?.hitFx ?? null;
+    const fxMeta = fxImage && Array.isArray(skin.meta?.hitFx) ? skin.meta : null;
+    const windowSeconds = fxMeta ? Math.max(0.05, Number(fxMeta.hitFxDuration) || 0.5) : 0.48;
+    const fxColumns = fxMeta ? fxMeta.hitFx[0] : 0;
+    const fxRows = fxMeta ? fxMeta.hitFx[1] : 0;
+    const fxFrames = fxColumns * fxRows;
     const hits = [];
     for (const [lineIndex, line] of (chart.judgeLineList ?? []).entries()) {
       const runtime = this.app.scene.lines[lineIndex];
@@ -898,22 +1118,45 @@ export class Viewer {
         ? hit.entry.note.tintHitEffects
         : noteTypeColor(hit.entry.note.type);
       const radius = (16 + 86 * (1 - (1 - progress) ** 2)) * Math.max(0.6, Math.min(1.35, scale));
-      ctx.globalAlpha = alpha * 0.65;
-      ctx.strokeStyle = rgba(color, 1);
-      ctx.lineWidth = Math.max(1.5, 4.2 * (1 - progress) * Math.max(0.6, Math.min(1.4, scale)));
-      ctx.beginPath();
-      ctx.arc(point.x, point.y, radius, 0, TAU);
-      ctx.stroke();
+      if (fxMeta && fxFrames > 0) {
+        const frame = Math.min(fxFrames - 1, Math.floor(progress * fxFrames));
+        const column = frame % fxColumns;
+        const row = Math.floor(frame / fxColumns);
+        const sourceWidth = fxImage.naturalWidth / fxColumns;
+        const sourceHeight = fxImage.naturalHeight / fxRows;
+        const effectWidth = 190 * Math.max(0.6, Math.min(1.35, scale)) * (Number(fxMeta.hitFxScale) || 1);
+        const effectHeight = effectWidth * sourceHeight / Math.max(1, sourceWidth);
+        const rotation = fxMeta.hitFxRotate ? angle + (Number(pos.rotation) || 0) * Math.PI / 180 : 0;
+        ctx.save();
+        ctx.globalAlpha = Math.min(1, alpha * 1.15);
+        ctx.translate(point.x, point.y);
+        if (rotation) ctx.rotate(rotation);
+        ctx.drawImage(
+          fxImage,
+          column * sourceWidth, row * sourceHeight, sourceWidth, sourceHeight,
+          -effectWidth / 2, -effectHeight / 2, effectWidth, effectHeight,
+        );
+        ctx.restore();
+      } else {
+        ctx.globalAlpha = alpha * 0.65;
+        ctx.strokeStyle = rgba(color, 1);
+        ctx.lineWidth = Math.max(1.5, 4.2 * (1 - progress) * Math.max(0.6, Math.min(1.4, scale)));
+        ctx.beginPath();
+        ctx.arc(point.x, point.y, radius, 0, TAU);
+        ctx.stroke();
+      }
       // Simple square particles.
-      const seed = hashNumber(hit.entry.note._id ?? 'note');
-      for (let index = 0; index < 7; index++) {
-        const angleParticle = (seed % 360) * Math.PI / 180 + index * TAU / 7;
-        const speed = 26 + ((seed >>> (index + 3)) % 40);
-        const distance = speed * progress * Math.max(0.65, Math.min(1.4, scale));
-        ctx.globalAlpha = alpha * 0.75;
-        ctx.fillStyle = rgba(color, 1);
-        const size = Math.max(1.2, 4.2 * (1 - progress) * scale);
-        ctx.fillRect(point.x + Math.cos(angleParticle) * distance - size / 2, point.y + Math.sin(angleParticle) * distance - size / 2, size, size);
+      if (!fxMeta || !fxMeta.hideParticles) {
+        const seed = hashNumber(hit.entry.note._id ?? 'note');
+        for (let index = 0; index < 7; index++) {
+          const angleParticle = (seed % 360) * Math.PI / 180 + index * TAU / 7;
+          const speed = 26 + ((seed >>> (index + 3)) % 40);
+          const distance = speed * progress * Math.max(0.65, Math.min(1.4, scale));
+          ctx.globalAlpha = alpha * 0.75;
+          ctx.fillStyle = rgba(color, 1);
+          const size = Math.max(1.2, 4.2 * (1 - progress) * scale);
+          ctx.fillRect(point.x + Math.cos(angleParticle) * distance - size / 2, point.y + Math.sin(angleParticle) * distance - size / 2, size, size);
+        }
       }
     }
     ctx.restore();
@@ -1019,7 +1262,7 @@ export class Viewer {
             : 'Drag 放置：点击放置，Esc / V 返回选择';
     } else if (noteCount) hint = `已选择 ${noteCount} 个音符`;
     else if (eventCount) hint = `已选择 ${eventCount} 个关键帧`;
-    else if (app.selection.kind === 'line') hint = '拖动音符改 X · 框选可多选 · 空格播放';
+    else if (app.selection.kind === 'line') hint = '拖动判定线改位置 · 拖动音符改 X/时间 · 勾定可保持全段数值';
     if (hint) {
       ctx.save();
       ctx.font = '500 11px Inter, "Segoe UI", "Microsoft YaHei", sans-serif';

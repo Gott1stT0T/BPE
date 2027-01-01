@@ -79,6 +79,77 @@ await page.evaluate(() => {
 await page.waitForTimeout(550);
 await shot('preview.png');
 
-console.log(JSON.stringify({ captured: ['screenshot.png', 'graph.png', 'library.png', 'preferences.png', 'preview.png'], errors }, null, 2));
+// Note lanes and the selected note's property rows.
+await page.evaluate(() => {
+  const app = window.BPE.app;
+  app.setPreviewMode(false);
+  app.setCurrentTime(4);
+  const line = app.chart.judgeLineList[0];
+  app.selectLine(line._id);
+});
+await page.waitForTimeout(350);
+await page.evaluate(() => {
+  const app = window.BPE.app;
+  const line = app.chart.judgeLineList[0];
+  const visible = new Set(app.viewer.hitAreas.filter(area => area.lineIndex === 0).map(area => area.noteId));
+  const rows = app.getTimelineRows().filter(row => row.kind === 'notes' && row.lineId === line._id);
+  for (const row of rows) {
+    const entry = row.notes.find(entry => visible.has(entry.raw._id));
+    if (entry) {
+      app.selectNote(entry.raw._id, { lineId: line._id });
+      break;
+    }
+  }
+});
+await page.waitForTimeout(450);
+await shot('note-timeline.png');
+
+// Export confirmation dialog.
+await page.evaluate(() => {
+  const app = window.BPE.app;
+  app.selectLine(app.chart.judgeLineList[0]._id);
+});
+await page.waitForTimeout(150);
+await page.click('[data-action="export"]');
+await page.waitForSelector('[data-export-format]');
+await page.waitForTimeout(350);
+await shot('export.png');
+await page.keyboard.press('Escape');
+await page.waitForTimeout(250);
+
+// BPM detection result inside chart settings.
+await page.evaluate(() => window.BPE.app.openChartSettingsModal());
+await page.waitForSelector('#cs-detect-bpm');
+await page.click('#cs-detect-bpm');
+await page.waitForFunction(() => !document.querySelector('#cs-bpm-detect-result')?.hidden, { timeout: 15000 });
+await page.waitForTimeout(250);
+await shot('bpm-detect.png');
+await page.keyboard.press('Escape');
+await page.waitForTimeout(250);
+
+// Import the bundled sample note material pack.
+await page.setInputFiles('#fileNoteSkin', resolve('assets/note-packs/bpe-neon-sample.zip'));
+await page.waitForFunction(() => window.BPE.app.media.noteSkin?.meta?.name === 'BPE Neon Sample', { timeout: 15000 });
+await page.waitForTimeout(600);
+await page.evaluate(() => {
+  const app = window.BPE.app;
+  app.setCurrentTime(4);
+  app.selectLine(app.chart.judgeLineList[0]._id);
+});
+await page.waitForTimeout(500);
+await shot('note-skin.png');
+
+// Pin ("勾定") state in the line inspector.
+await page.locator('[data-field="line-pin"]').check();
+await page.waitForTimeout(450);
+await shot('pin.png');
+
+console.log(JSON.stringify({
+  captured: [
+    'screenshot.png', 'graph.png', 'library.png', 'preferences.png', 'preview.png',
+    'note-timeline.png', 'export.png', 'bpm-detect.png', 'note-skin.png', 'pin.png',
+  ],
+  errors,
+}, null, 2));
 await browser.close();
 if (errors.length) process.exitCode = 2;

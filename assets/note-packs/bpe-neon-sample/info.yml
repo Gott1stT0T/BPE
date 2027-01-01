@@ -1,0 +1,13 @@
+name: BPE Neon Sample
+author: "BPE contributors"
+description: "Original neon sample pack for BPE (Phira / prpr compatible)."
+holdAtlas: [80, 80]
+holdAtlasMH: [80, 80]
+holdRepeat: true
+holdKeepHead: true
+hitFx: [4, 4]
+hitFxDuration: 0.45
+hitFxScale: 1.0
+hitFxRotate: false
+hitFxTinted: false
+hideParticles: true

@@ -288,8 +288,10 @@ export class Inspector {
         <div class="check-row">
           ${checkboxField('显示（眼睛）', 'line-visible', line._visible !== false)}
           ${checkboxField('锁定（禁止编辑）', 'line-locked', Boolean(line._locked))}
+          ${checkboxField('勾定（位置/旋转/不透明度/缩放全段固定）', 'line-pin', Boolean(line._pinned))}
           ${checkboxField('音符不越过判定线', 'line-cover', Number(line.isCover ?? 1) === 1)}
         </div>
+        <p class="muted-note">勾定会写入全段固定的基础变换轨道（可撤销），之后拖动判定线只更新固定数值；取消勾定后可继续添加关键帧。未勾定时，拖动只改写当前时间所在的事件。</p>
       `)}
       ${section('事件层', `
         ${selectField('当前事件层', 'active-layer', activeLayer, layerOptions)}
@@ -326,6 +328,7 @@ export class Inspector {
       ${section('位置与外观', `
         <div class="field-grid">
           ${numberField('位置 X', 'note-x', fmt(note.positionX, 1), 'step="1" min="-2000" max="2000"')}
+          ${numberField('旋转', 'note-rotation', fmt(note.rotation ?? 0, 1), 'step="1"')}
           ${numberField('速度', 'note-speed', fmt(note.speed ?? 1, 2), 'step="0.05"')}
           ${numberField('大小', 'note-size', fmt(note.size ?? 1, 2), 'step="0.05" min="0.05"')}
           ${numberField('Y 偏移', 'note-yoffset', fmt(note.yOffset ?? 0, 1), 'step="1"')}
@@ -333,7 +336,7 @@ export class Inspector {
           ${numberField('可见时间', 'note-visible-time', fmt(note.visibleTime ?? 999999, 0), 'step="0.1"')}
         </div>
         ${colorField('主题色', 'note-tint', rgbToHex(color))}
-        <div class="hint-box compact"><p>快捷键：Q 放置 Tap，W 放置 Drag，E 放置 Flick，R 放置 Hold。拖动时间轴上的音符标记可调整时间，在视口中左右拖动可调整 X。</p></div>
+        <div class="hint-box compact"><p>快捷键：Q 放置 Tap，W 放置 Drag，E 放置 Flick，R 放置 Hold。在视口中直接拖动音符可同时调整 X 与时间；拖动时间轴音符标记可调整时间。</p></div>
       `)}
       ${section('快捷操作', `
         <div class="button-row">

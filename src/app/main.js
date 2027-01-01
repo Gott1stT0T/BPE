@@ -23,12 +23,24 @@ import { EFFECT_PRESETS, presetById } from '../core/presets.js';
 import { diagnoseChart } from '../core/diagnostics.js';
 import { readZip, writeZip } from '../core/zip.js';
 import { SceneRuntime } from '../core/runtime.js';
+import { parseNoteSkinArchive, imageMimeForName } from '../core/note-skin.js';
+import { detectBpmFromAudioBuffer } from '../core/bpm-detect.js';
 
 const PREFS_KEY = 'bpe.prefs.v1';
 const LAST_PROJECT_KEY = 'bpe.last-project.v1';
 const VIEW_PREFIX = 'bpe.view.v1.';
 const MAX_UNDO = 80;
 const DPR_CAP = 2.5;
+
+const NOTE_TIMELINE_FIELDS = [
+  { field: 'note-x', property: 'positionX', label: '位置 X', step: 1, digits: 1, sensitivity: 1, min: -2000, max: 2000 },
+  { field: 'note-yoffset', property: 'yOffset', label: 'Y 偏移', step: 1, digits: 1, sensitivity: 1 },
+  { field: 'note-rotation', property: 'rotation', label: '旋转', step: 1, digits: 1, sensitivity: 0.5 },
+  { field: 'note-alpha', property: 'alpha', label: '不透明度', step: 1, digits: 0, sensitivity: 1, min: 0, max: 255, integer: true },
+  { field: 'note-size', property: 'size', label: '大小', step: 0.05, digits: 2, sensitivity: 0.02, min: 0.05 },
+  { field: 'note-speed', property: 'speed', label: '速度', step: 0.05, digits: 2, sensitivity: 0.02 },
+  { field: 'note-visible-time', property: 'visibleTime', label: '可见时间', step: 10, digits: 1, sensitivity: 0.5, min: 0 },
+];
 
 const DEFAULT_PREFS = {
   theme: 'bae',
@@ -273,6 +285,7 @@ export class App {
       audioBlob: null, audioName: '', audioBuffer: null, audioDuration: 0, audioPeaks: null,
       backgroundBlob: null, backgroundName: '', backgroundImage: null, backgroundUrl: null,
       backgroundWidth: 0, backgroundHeight: 0,
+      noteSkinBlob: null, noteSkinName: '', noteSkin: null,
     };
     this.audioContext = null;
     this.audioSource = null;
@@ -377,6 +390,7 @@ export class App {
       timelinePanel: $id('timelinePanel'),
       timelineTabName: $id('timelineTabName'),
       btnAddKeyframe: $id('btnAddKeyframe'),
+      btnSplitEvent: $id('btnSplitEvent'),
       btnGraphToggle: $id('btnGraphToggle'),
       snapSelect: $id('snapSelect'),
       btnTimelineZoomOut: $id('btnTimelineZoomOut'),
@@ -412,6 +426,7 @@ export class App {
       fileImport: $id('fileImport'),
       fileAudio: $id('fileAudio'),
       fileBackground: $id('fileBackground'),
+      fileNoteSkin: $id('fileNoteSkin'),
     };
   }
 
@@ -550,6 +565,7 @@ export class App {
         audioBuffer: null, audioDuration: Number(record.audioDuration) || 0, audioPeaks: null,
         backgroundBlob: mediaRecord?.backgroundBlob ?? null, backgroundName: record.backgroundName || '',
         backgroundImage: null, backgroundUrl: null, backgroundWidth: 0, backgroundHeight: 0,
+        noteSkinBlob: mediaRecord?.noteSkinBlob ?? null, noteSkinName: record.noteSkinName || '', noteSkin: null,
       };
 
       this.selection = { kind: 'none', lineId: null, noteIds: new Set(), eventIds: new Set() };
@@ -586,7 +602,7 @@ export class App {
         timelinePxPerSecond: 55, timelineScroll: 0, timelineSnap: '1/4',
         ...(savedView ?? {}),
       };
-      if (!['1', '1/2', '1/4', '1/8', 'off'].includes(String(this.view.timelineSnap))) this.view.timelineSnap = '1/4';
+      if (String(this.view.timelineSnap) !== 'off' && !(snapDivision(this.view.timelineSnap) > 0)) this.view.timelineSnap = '1/4';
       this.view.viewerZoom = clamp(this.view.viewerZoom, 0.25, 8);
       this.view.timelinePxPerSecond = clamp(this.view.timelinePxPerSecond, 8, 500);
 
@@ -612,6 +628,15 @@ export class App {
           this.toast('音乐解码失败，仍可编辑谱面，但播放时没有声音。', 'warn', 4200);
         }
       }
+      if (this.media.noteSkinBlob) {
+        try {
+          this.media.noteSkin = await this.loadNoteSkinBlob(this.media.noteSkinBlob, this.media.noteSkinName);
+          this.media.noteSkinName = this.media.noteSkin.meta.name;
+        } catch (error) {
+          console.warn('[bpe] note skin load failed', error);
+          this.media.noteSkin = null;
+        }
+      }
 
       this.baseDuration = Number(record.duration) > 0 ? Number(record.duration) : 30;
       this.duration = this.computeDuration();
@@ -631,6 +656,7 @@ export class App {
       this.els.graphEditor.hidden = !this.graphOpen;
       this.els.graphEditor.classList.toggle('is-open', this.graphOpen);
       this.scene.compile(this.chart, this.tempo, { force: true });
+      this.refreshPinnedFlags();
       this.refreshDiagnostics();
       this.renderAll();
       this.updateTransportUI();
@@ -838,6 +864,7 @@ export class App {
       audioName: this.media.audioName || this.chart.META.song || '',
       audioDuration: this.media.audioDuration || 0,
       backgroundName: this.media.backgroundName || this.chart.META.background || this.chart.META.illustration || '',
+      noteSkinName: this.media.noteSkin?.meta?.name || this.media.noteSkinName || '',
       duration: this.baseDuration,
       lastTime: this.currentTime,
       workArea: { start: this.workArea.start, end: this.workArea.end },
@@ -884,6 +911,7 @@ export class App {
         id: this.projectId,
         audioBlob: this.media.audioBlob,
         backgroundBlob: this.media.backgroundBlob,
+        noteSkinBlob: this.media.noteSkinBlob,
       });
       this.mediaDirty = false;
       return true;
@@ -1007,6 +1035,31 @@ export class App {
     });
   }
 
+  async loadNoteSkinBlob(blob, fileName = '') {
+    const files = await readZip(await blob.arrayBuffer());
+    const parsed = parseNoteSkinArchive(files, fileName);
+    const images = {};
+    const imageNames = {};
+    for (const [key, entry] of Object.entries(parsed.images)) {
+      const imageBlob = new Blob([entry.bytes], { type: imageMimeForName(entry.name) });
+      images[key] = await this.loadImageBlob(imageBlob);
+      imageNames[key] = entry.name;
+    }
+    const clampAtlas = (atlas, image) => {
+      if (!image) return atlas;
+      const height = image.naturalHeight || 0;
+      const tail = Math.max(0, Math.min(height, Number(atlas?.[0] ?? 0)));
+      const head = Math.max(0, Math.min(height - tail, Number(atlas?.[1] ?? 0)));
+      return [tail, head];
+    };
+    const meta = {
+      ...parsed.meta,
+      holdAtlas: clampAtlas(parsed.meta.holdAtlas, images.hold),
+      holdAtlasMH: clampAtlas(parsed.meta.holdAtlasMH, images.holdMh ?? images.hold),
+    };
+    return { ...parsed, meta, images, imageNames };
+  }
+
   makeThumbnail(image) {
     try {
       const canvas = document.createElement('canvas');
@@ -1069,7 +1122,7 @@ export class App {
       <div class="tb-spacer"></div>
       <button type="button" class="tb-btn" data-action="toggle-preview" id="tbPreview" title="试玩预览 (F5)">${icon('play', 14)}<span>试玩</span></button>
       <button type="button" class="tb-btn" data-action="save" title="保存到项目库 (Ctrl+S)">${icon('save', 15)}<span>保存</span></button>
-      <button type="button" class="tb-btn is-accent" data-action="export-pez" title="导出可携带素材的 PEZ 工程包">${icon('upload', 14)}<span>导出</span></button>
+      <button type="button" class="tb-btn is-accent" data-action="export" title="导出谱面、PEZ 或当前帧">${icon('upload', 14)}<span>导出</span></button>
     `;
   }
 
@@ -1090,14 +1143,14 @@ export class App {
           { label: '导入谱面 / PEZ / ZIP…', action: 'import', shortcut: 'Ctrl+I' },
           { label: '导入音乐…', action: 'import-audio' },
           { label: '导入曲绘…', action: 'import-background' },
+          { label: '导入音符材质包…', action: 'import-note-skin' },
+          { label: '音符材质信息…', action: 'open-note-skin' },
           separator,
           { label: '保存到项目库', action: 'save', shortcut: 'Ctrl+S', disabled: !this.projectId },
           { label: '保存命名版本…', action: 'save-version', shortcut: 'Ctrl+Shift+S', disabled: !this.projectId },
           { label: '版本历史…', action: 'versions', disabled: !this.projectId },
           separator,
-          { label: '导出 RPE JSON', action: 'export-json' },
-          { label: '导出 PEZ 工程包', action: 'export-pez' },
-          { label: '导出当前帧 PNG', action: 'export-frame' },
+          { label: '导出…', action: 'export' },
           separator,
           { label: '打开演示谱面', action: 'open-demo' },
         ];
@@ -1148,6 +1201,7 @@ export class App {
           separator,
           { label: line?._visible === false ? '显示当前判定线' : '隐藏当前判定线', action: 'toggle-line-visible', disabled: !line },
           { label: line?._locked ? '解锁当前判定线' : '锁定当前判定线', action: 'toggle-line-lock', disabled: !line },
+          { label: line?._pinned ? '取消勾定当前判定线' : '勾定当前判定线（数值全段固定）', action: 'toggle-line-pin', checked: Boolean(line?._pinned), disabled: !line || selectedLineLocked },
           separator,
           { label: '删除当前判定线', action: 'delete-line', disabled: !line || lineCount <= 1 },
         ];
@@ -1338,6 +1392,7 @@ export class App {
     }));
 
     els.btnAddKeyframe.addEventListener('click', () => this.dispatchAction('add-keyframe'));
+    els.btnSplitEvent?.addEventListener('click', () => this.dispatchAction('event-split'));
     els.btnGraphToggle.addEventListener('click', () => this.dispatchAction('toggle-graph'));
     els.snapSelect.addEventListener('change', () => {
       this.view.timelineSnap = els.snapSelect.value;
@@ -1353,6 +1408,16 @@ export class App {
     }));
 
     els.trackList.addEventListener('click', event => this.onTrackListClick(event));
+    els.trackList.addEventListener('change', event => {
+      const input = event.target.closest?.('[data-note-field]');
+      if (input) this.onTimelineNoteFieldChange(input.dataset.noteId, input.dataset.noteField, input.value);
+    });
+    els.trackList.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && event.target.matches?.('[data-note-field]')) {
+        event.preventDefault();
+        event.target.blur();
+      }
+    });
     const syncFromList = () => { if (els.trackScroll.scrollTop !== els.trackListScroll.scrollTop) els.trackScroll.scrollTop = els.trackListScroll.scrollTop; };
     const syncFromCanvas = () => { if (els.trackListScroll.scrollTop !== els.trackScroll.scrollTop) els.trackListScroll.scrollTop = els.trackScroll.scrollTop; };
     els.trackListScroll.addEventListener('scroll', syncFromList, { passive: true });
@@ -1381,6 +1446,11 @@ export class App {
       const file = els.fileBackground.files?.[0];
       els.fileBackground.value = '';
       if (file) await this.importBackgroundFile(file);
+    });
+    els.fileNoteSkin.addEventListener('change', async () => {
+      const file = els.fileNoteSkin.files?.[0];
+      els.fileNoteSkin.value = '';
+      if (file) await this.importNoteSkinFile(file);
     });
 
     window.addEventListener('keydown', event => this.onKeyDown(event));
@@ -1616,6 +1686,10 @@ export class App {
   updateTimelineHeader() {
     if (this.els.btnGraphToggle) this.els.btnGraphToggle.classList.toggle('is-active', this.graphOpen);
     if (this.els.graphEditor) this.els.graphEditor.hidden = !this.graphOpen;
+    if (this.els.btnSplitEvent) {
+      const selectedEvents = this.selection.kind === 'events' ? this.selection.eventIds.size : 0;
+      this.els.btnSplitEvent.disabled = selectedEvents === 0;
+    }
   }
 
   updatePlaybackButtons() {
@@ -1693,6 +1767,8 @@ export class App {
       : (this.media.backgroundName ? '曲绘' : '未导入');
     const audioSearch = `${this.media.audioName} ${meta.song}`.toLowerCase();
     const backgroundSearch = `${this.media.backgroundName} ${meta.background} ${meta.illustration}`.toLowerCase();
+    const noteSkinName = this.media.noteSkin?.meta?.name || this.media.noteSkinName || '';
+    const noteSkinSearch = `${noteSkinName} 音符材质 note skin`.toLowerCase();
     const rows = [
       `<div class="tree-group" data-tree-group>
         <div class="tree-group-title">${icon('project', 12)}<span>合成</span><span class="tree-count">${stats.lines} 线</span></div>
@@ -1701,12 +1777,16 @@ export class App {
         </div>
       </div>`,
       `<div class="tree-group" data-tree-group>
-        <div class="tree-group-title">${icon('folder', 12)}<span>素材</span><span class="tree-count">2</span></div>
+        <div class="tree-group-title">${icon('folder', 12)}<span>素材</span><span class="tree-count">3</span></div>
         <div class="tree-row is-media ${q && !audioSearch.includes(q) ? 'is-filtered' : ''}" data-tree-kind="audio" data-search="${escapeHtml(audioSearch)}">
           <span class="tree-icon">${icon('music', 14)}</span><span class="tree-name">${escapeHtml(this.media.audioName || meta.song || '未导入音乐')}</span><span class="tree-meta">${escapeHtml(audioMeta)}</span>
         </div>
         <div class="tree-row is-media ${q && !backgroundSearch.includes(q) ? 'is-filtered' : ''}" data-tree-kind="background" data-search="${escapeHtml(backgroundSearch)}">
           <span class="tree-icon">${icon('image', 14)}</span><span class="tree-name">${escapeHtml(this.media.backgroundName || meta.background || meta.illustration || '未导入曲绘')}</span><span class="tree-meta">${escapeHtml(backgroundMeta)}</span>
+        </div>
+        <div class="tree-row is-media ${q && !noteSkinSearch.includes(q) ? 'is-filtered' : ''}" data-tree-kind="note-skin" data-search="${escapeHtml(noteSkinSearch)}" title="音符材质包">
+          <span class="tree-icon">${icon('star', 14)}</span><span class="tree-name">音符材质</span>
+          <span class="tree-row-tail"><span class="tree-meta">${escapeHtml(noteSkinName || '未导入')}</span><button type="button" class="tree-action" data-action="import-note-skin" title="导入 Phira / prpr 音符材质 ZIP">${icon('upload', 12)}</button></span>
         </div>
       </div>`,
     ].join('');
@@ -1779,6 +1859,8 @@ export class App {
       this.toast('双击音频从开头预览。', 'info', 1600);
     } else if (kind === 'background') {
       this.toast('双击曲绘切换背景显示。', 'info', 1600);
+    } else if (kind === 'note-skin') {
+      this.openNoteSkinModal();
     }
   }
 
@@ -2152,7 +2234,7 @@ export class App {
       }
       rows.push({ kind: 'line', line, lineIndex, lineId, expanded, layerIndex, summaryEvents });
       if (!expanded) continue;
-      const notes = (line.notes ?? []).map(note => {
+      const noteEntries = (line.notes ?? []).map(note => {
         let startSeconds = 0;
         let endSeconds = 0;
         try {
@@ -2160,8 +2242,43 @@ export class App {
           endSeconds = this.tempo.seconds(note.endTime, factor);
         } catch { /* keep zeros */ }
         return { raw: note, startSeconds, endSeconds };
-      }).sort((a, b) => a.startSeconds - b.startSeconds);
-      rows.push({ kind: 'notes', line, lineIndex, lineId, layerIndex, notes });
+      }).sort((a, b) => a.startSeconds - b.startSeconds || a.endSeconds - b.endSeconds || Number(a.raw.positionX ?? 0) - Number(b.raw.positionX ?? 0));
+      // Notes that sound together (or whose Hold bodies overlap) are laid out
+      // on separate tracks. Sequential notes keep sharing the first track.
+      const laneBounds = [];
+      const lanes = [];
+      for (const entry of noteEntries) {
+        // A tap occupies its instant, so two taps at the same beat must not
+        // share a lane. Holds may hand over to a following note at their end.
+        const occupiedUntil = Math.max(entry.endSeconds, entry.startSeconds + 1e-6);
+        let laneIndex = laneBounds.findIndex(end => end <= entry.startSeconds + 1e-9);
+        if (laneIndex < 0) {
+          laneIndex = laneBounds.length;
+          laneBounds.push(occupiedUntil);
+          lanes.push([]);
+        } else {
+          laneBounds[laneIndex] = occupiedUntil;
+        }
+        lanes[laneIndex].push(entry);
+      }
+      if (!lanes.length) lanes.push([]);
+      const selectedNoteId = this.selection.kind === 'notes' && this.selection.noteIds.size === 1
+        ? [...this.selection.noteIds][0]
+        : null;
+      for (const [laneIndex, laneNotes] of lanes.entries()) {
+        rows.push({
+          kind: 'notes', line, lineIndex, lineId, layerIndex, notes: laneNotes,
+          laneIndex, laneCount: lanes.length,
+        });
+        const selectedEntry = selectedNoteId ? laneNotes.find(entry => entry.raw._id === selectedNoteId) : null;
+        if (!selectedEntry) continue;
+        for (const field of NOTE_TIMELINE_FIELDS) {
+          rows.push({
+            kind: 'noteProperty', line, lineIndex, lineId, layerIndex,
+            note: selectedEntry, field, laneIndex, laneCount: lanes.length,
+          });
+        }
+      }
       const types = [...BASE_EVENT_TYPES];
       for (const type of ['scaleXEvents', 'scaleYEvents']) {
         if ((line.extended?.[type]?.length ?? 0) > 0) types.push(type);
@@ -2196,14 +2313,25 @@ export class App {
           <span class="row-actions">
             <button type="button" class="row-action ${row.line._visible === false ? 'is-off' : 'is-on'}" title="${row.line._visible === false ? '显示判定线' : '隐藏判定线'}" data-action="toggle-line-visible" data-line="${escapeHtml(row.lineId)}">${icon(row.line._visible === false ? 'eyeOff' : 'eye', 13)}</button>
             <button type="button" class="row-action ${row.line._locked ? 'is-off' : 'is-on'}" title="${row.line._locked ? '解锁判定线' : '锁定判定线'}" data-action="toggle-line-lock" data-line="${escapeHtml(row.lineId)}">${icon(row.line._locked ? 'lock' : 'unlock', 13)}</button>
+            <button type="button" class="row-action ${row.line._pinned ? 'is-on' : 'is-off'}" title="${row.line._pinned ? '取消勾定' : '勾定（位置/旋转/不透明度/缩放全段保持同一数值）'}" data-action="toggle-line-pin" data-line="${escapeHtml(row.lineId)}">${icon('pin', 13)}</button>
           </span>
         </div>`;
       }
       if (row.kind === 'notes') {
+        const laneLabel = row.laneCount > 1 ? `音符 ${row.laneIndex + 1}` : '音符';
         return `<div class="track-row is-note" data-row-kind="notes" data-line="${escapeHtml(row.lineId)}">
           <span class="row-key-dot is-empty"></span>
-          <span class="row-name">${icon('note', 12)} 音符</span>
+          <span class="row-name">${icon('note', 12)} ${laneLabel}</span>
           <span class="row-type">${row.notes.length}</span>
+        </div>`;
+      }
+      if (row.kind === 'noteProperty') {
+        const note = row.note.raw;
+        const value = Number(note[row.field.property] ?? 0);
+        return `<div class="track-row is-note-prop" data-row-kind="noteProperty" data-line="${escapeHtml(row.lineId)}" data-note="${escapeHtml(note._id)}" data-field="${row.field.field}">
+          <span class="row-key-dot is-empty"></span>
+          <span class="row-name">${escapeHtml(row.field.label)}</span>
+          <input class="row-value-input mono" type="number" data-note-field="${row.field.field}" data-note-id="${escapeHtml(note._id)}" value="${Number.isFinite(value) ? Number(value.toFixed(row.field.digits)) : 0}" step="${row.field.step}" ${row.field.min !== undefined ? `min="${row.field.min}"` : ''} ${row.field.max !== undefined ? `max="${row.field.max}"` : ''} ${row.line._locked ? 'disabled' : ''} aria-label="${escapeHtml(row.field.label)}">
         </div>`;
       }
       const active = this.activeLineId === row.lineId && this.activeProperty === row.type;
@@ -2219,6 +2347,7 @@ export class App {
   }
 
   onTrackListClick(event) {
+    if (event.target.closest?.('input, select, textarea')) return;
     const action = event.target.closest('[data-action]');
     if (action) {
       const kind = action.dataset.action;
@@ -2241,9 +2370,27 @@ export class App {
     if (!row) return;
     if (row.dataset.rowKind === 'property') {
       this.focusTrack(row.dataset.line, row.dataset.type, Number(row.dataset.layer));
+    } else if (row.dataset.rowKind === 'noteProperty') {
+      this.selectNote(row.dataset.note, { lineId: row.dataset.line });
+    } else if (row.dataset.rowKind === 'notes') {
+      this.selectLine(row.dataset.line);
     } else {
       this.selectLine(row.dataset.line);
     }
+  }
+
+  onTimelineNoteFieldChange(noteId, field, value) {
+    const found = findNoteById(this.chart, noteId);
+    if (!found) return;
+    if (found.line._locked) {
+      this.toast('判定线已锁定，无法在时间轴上编辑音符。', 'warn', 2400);
+      this.renderTrackList();
+      return;
+    }
+    if (this.selection.kind !== 'notes' || !this.selection.noteIds.has(noteId)) {
+      this.selectNote(noteId, { lineId: found.line._id });
+    }
+    this.changeNoteField(field, value);
   }
 
   collapseAllLines() {
@@ -2269,6 +2416,7 @@ export class App {
     this.updateDuration();
     this.ensureActiveLine();
     this.pruneSelection();
+    this.refreshPinnedFlags();
     this.clampTimelineAfterChange();
     this.refreshDiagnostics();
     this.renderProjectPanel();
@@ -2845,6 +2993,140 @@ export class App {
     });
   }
 
+  lineLocalEndBeat(line) {
+    const factor = Number(line?.bpmfactor ?? 1) || 1;
+    try {
+      return Math.max(1, this.tempo.beat(Math.max(this.duration, this.currentTime + 0.1), factor) + 16);
+    } catch {
+      return 64;
+    }
+  }
+
+  lineTransformsAreConstant(line) {
+    const constantTrack = events => {
+      if (!Array.isArray(events) || !events.length) return true;
+      let reference = null;
+      for (const event of events) {
+        if (!Number.isFinite(Number(event.start)) || !Number.isFinite(Number(event.end))) return false;
+        if (Math.abs(Number(event.start) - Number(event.end)) > 1e-7) return false;
+        const value = Number(event.start);
+        if (reference === null) reference = value;
+        else if (Math.abs(reference - value) > 1e-7) return false;
+      }
+      return true;
+    };
+    for (const layer of line.eventLayers ?? []) {
+      for (const type of ['moveXEvents', 'moveYEvents', 'rotateEvents', 'alphaEvents']) {
+        if (!constantTrack(layer?.[type])) return false;
+      }
+    }
+    for (const type of ['scaleXEvents', 'scaleYEvents']) {
+      if (!constantTrack(line.extended?.[type])) return false;
+    }
+    return true;
+  }
+
+  refreshPinnedFlags() {
+    for (const line of this.chart?.judgeLineList ?? []) {
+      if (line._pinned && !this.lineTransformsAreConstant(line)) line._pinned = false;
+    }
+  }
+
+  setLinePinned(lineId, enabled) {
+    const index = findLineIndexById(this.chart, lineId);
+    if (index < 0) return;
+    const source = this.chart.judgeLineList[index];
+    if (source._locked) {
+      this.toast('判定线已锁定，先解锁再修改勾定。', 'warn', 2400);
+      this.inspector?.render();
+      return;
+    }
+    if (!enabled) {
+      this.commit('取消勾定判定线', chart => {
+        const line = chart.judgeLineList.find(entry => entry._id === lineId);
+        if (line) line._pinned = false;
+      });
+      return;
+    }
+    const runtime = this.scene?.lines?.[index];
+    const state = runtime ? runtime.state(this.currentTime) : null;
+    if (!state) return;
+    const endBeat = this.lineLocalEndBeat(source);
+    const values = {
+      x: Number(state.x) || 0,
+      y: Number(state.y) || 0,
+      rotation: Number(state.rotation) || 0,
+      alpha: Number(state.alpha) || 0,
+      scaleX: Number(state.scaleX) || 0,
+      scaleY: Number(state.scaleY) || 0,
+    };
+    const result = this.commit('勾定判定线数值', chart => {
+      const line = chart.judgeLineList.find(entry => entry._id === lineId);
+      if (!line) return;
+      line.eventLayers = Array.isArray(line.eventLayers) && line.eventLayers.length ? line.eventLayers : [{}];
+      const base = line.eventLayers[0];
+      base.moveXEvents = [createEvent(values.x, values.x, 0, endBeat)];
+      base.moveYEvents = [createEvent(values.y, values.y, 0, endBeat)];
+      base.rotateEvents = [createEvent(values.rotation, values.rotation, 0, endBeat)];
+      base.alphaEvents = [createEvent(values.alpha, values.alpha, 0, endBeat)];
+      for (const layer of line.eventLayers.slice(1)) {
+        layer.moveXEvents = [];
+        layer.moveYEvents = [];
+        layer.rotateEvents = [];
+        layer.alphaEvents = [];
+      }
+      line.extended = line.extended && typeof line.extended === 'object' ? line.extended : {};
+      line.extended.scaleXEvents = [createEvent(values.scaleX, values.scaleX, 0, endBeat)];
+      line.extended.scaleYEvents = [createEvent(values.scaleY, values.scaleY, 0, endBeat)];
+      line._pinned = true;
+    });
+    if (result.ok) this.toast('已勾定：位置、旋转、不透明度与缩放全段保持同一数值。', 'success', 2600);
+  }
+
+  /**
+   * Move a line transform by a local-space delta while editing. A pinned line
+   * updates its constant tracks; an unpinned line updates the event that is
+   * active at the playhead in the current event layer.
+   */
+  adjustLineDragAxis(lineId, type, delta) {
+    const numericDelta = Number(delta);
+    if (!Number.isFinite(numericDelta) || Math.abs(numericDelta) < 1e-9) return;
+    const line = this.chart.judgeLineList.find(entry => entry._id === lineId);
+    if (!line) return;
+    const endBeat = this.lineLocalEndBeat(line);
+    let track;
+    if (line._pinned) {
+      track = ensureEventTrack(line, 0, type);
+      if (!track.length) {
+        track.push(createEvent(numericDelta, numericDelta, 0, endBeat));
+      } else {
+        for (const event of track) {
+          event.start = Number(event.start) + numericDelta;
+          event.end = Number(event.end) + numericDelta;
+        }
+      }
+      return;
+    }
+    const layerIndex = this.activeLayerForLine(lineId);
+    track = ensureEventTrack(line, layerIndex, type);
+    const beat = this.lineBeatAtTime(line, this.currentTime);
+    let governing = null;
+    let governingStart = -Infinity;
+    for (const event of track) {
+      const start = beatValue(event.startTime);
+      if (start <= beat + 1e-9 && start >= governingStart) {
+        governing = event;
+        governingStart = start;
+      }
+    }
+    if (!governing) {
+      track.push(createEvent(numericDelta, numericDelta, 0, endBeat));
+    } else {
+      governing.start = Number(governing.start) + numericDelta;
+      governing.end = Number(governing.end) + numericDelta;
+    }
+  }
+
   trackValueAtBeat(line, type, layerIndex, beat) {
     const events = getEventTrack(line, type, layerIndex);
     if (!events.length) return EVENT_DEFAULTS[type] ?? 0;
@@ -3219,6 +3501,7 @@ export class App {
           : ensureEventTrack(line, found.layerIndex, found.type);
         const index = track.findIndex(event => event._id === found.event._id);
         if (index < 0) continue;
+        parts[1]._blockStart = true;
         track.splice(index, 1, parts[0], parts[1]);
         rightIds.push(parts[1]._id);
         splitCount += 1;
@@ -3429,6 +3712,11 @@ export class App {
   onInspectorChange(field, value, dataset = {}) {
     if (!field || this.booting) return;
     if (this.previewMode) { this.setPreviewMode(false); }
+    if (field === 'line-pin') {
+      const ref = this.selectedLine();
+      if (ref) this.setLinePinned(ref.line._id, Boolean(value));
+      return;
+    }
     if (field === 'active-layer') {
       const ref = this.selectedLine();
       if (ref) {
@@ -3523,7 +3811,7 @@ export class App {
     const noteId = ref.note._id;
     const booleanFields = ['note-above', 'note-fake'];
     const textBeatFields = ['note-start', 'note-end'];
-    const numericFields = ['note-x', 'note-speed', 'note-size', 'note-yoffset', 'note-alpha', 'note-visible-time'];
+    const numericFields = ['note-x', 'note-rotation', 'note-speed', 'note-size', 'note-yoffset', 'note-alpha', 'note-visible-time'];
     let next = value;
     if (booleanFields.includes(field)) next = Boolean(value);
     else if (textBeatFields.includes(field)) {
@@ -3539,7 +3827,7 @@ export class App {
     const labelMap = {
       'note-type': '修改音符类型', 'note-start': '修改音符开始拍', 'note-end': '修改音符结束拍',
       'note-x': '修改音符 X', 'note-above': '切换音符上下侧', 'note-fake': '切换假音符',
-      'note-speed': '修改音符速度', 'note-size': '修改音符大小', 'note-yoffset': '修改音符 Y 偏移',
+      'note-rotation': '修改音符旋转', 'note-speed': '修改音符速度', 'note-size': '修改音符大小', 'note-yoffset': '修改音符 Y 偏移',
       'note-alpha': '修改音符不透明度', 'note-visible-time': '修改音符可见时间', 'note-tint': '修改音符颜色',
     };
     this.commit(labelMap[field] ?? '修改音符', chart => {
@@ -3572,6 +3860,7 @@ export class App {
           break;
         }
         case 'note-x': note.positionX = next; break;
+        case 'note-rotation': note.rotation = next; break;
         case 'note-above': note.above = Boolean(next) ? 1 : 2; break;
         case 'note-fake': note.isFake = Boolean(next) ? 1 : 0; break;
         case 'note-speed': note.speed = next; break;
@@ -3656,12 +3945,12 @@ export class App {
       case 'import': this.els.fileImport.click(); return;
       case 'import-audio': this.els.fileAudio.click(); return;
       case 'import-background': this.els.fileBackground.click(); return;
+      case 'import-note-skin': this.els.fileNoteSkin.click(); return;
+      case 'open-note-skin': this.openNoteSkinModal(); return;
       case 'save': await this.saveCurrent({ auto: false, media: true }); return;
       case 'save-version': return this.openSaveVersionModal();
       case 'versions': return this.openVersionHistoryModal();
-      case 'export-json': return this.exportJson();
-      case 'export-pez': return this.exportPez();
-      case 'export-frame': return this.exportFrame();
+      case 'export': return this.openExportModal(data.format || this.lastExportFormat || 'pez');
       case 'open-demo': return this.openDemo();
       case 'open-book': window.open('./README.md', '_blank', 'noopener'); return;
       case 'docs': window.open('./README.md', '_blank', 'noopener'); return;
@@ -3686,6 +3975,12 @@ export class App {
       case 'remove-layer': this.removeLayer(); return;
       case 'toggle-line-visible': this.toggleLineVisible(data.line); return;
       case 'toggle-line-lock': this.toggleLineLock(data.line); return;
+      case 'toggle-line-pin': {
+        const targetId = data.line ?? (this.selection.kind === 'line' ? this.selection.lineId : this.activeLineId);
+        const index = findLineIndexById(this.chart, targetId);
+        if (index >= 0) this.setLinePinned(targetId, !this.chart.judgeLineList[index]._pinned);
+        return;
+      }
       case 'toggle-preview': this.setPreviewMode(!this.previewMode); return;
       case 'toggle-loop': this.setPref('loop', !this.prefs.loop); return;
       case 'toggle-graph': this.toggleGraph(); return;
@@ -4215,7 +4510,12 @@ export class App {
           <h3 style="margin-top:0">BPM 列表</h3>
           <p>拍数使用 <code>12:1/2</code> 或小数写法。修改 BPM 会改变谱面物件与音乐对齐的绝对时间。</p>
           <div id="cs-bpm-rows" style="margin-top:8px">${draft.BPMList.map(point => rowHtml(point.startTime, point.bpm)).join('')}</div>
-          <button type="button" class="btn btn-quiet" id="cs-add-bpm">${icon('plus', 13)} 添加速度标记</button>
+          <div class="bpm-detect-row">
+            <button type="button" class="btn btn-quiet" id="cs-add-bpm">${icon('plus', 13)} 添加速度标记</button>
+            <button type="button" class="btn btn-quiet" id="cs-detect-bpm">${icon('audio', 13)} 检测音乐 BPM</button>
+          </div>
+          <p class="modal-tip">BPM 检测分析当前项目的音乐，结果不会自动写入谱面；确认数值后点击“应用设置”才会生效。</p>
+          <div id="cs-bpm-detect-result" class="bpm-detect-result" hidden></div>
         </div>
         <p class="modal-tip">当前项目素材：${escapeHtml(this.media.audioName || '无音乐')} · ${escapeHtml(this.media.backgroundName || '无曲绘')}。替换素材请关闭此窗口后使用项目面板或“文件 → 导入”。</p>
       `,
@@ -4238,6 +4538,65 @@ export class App {
             lastBpm = Number(last.querySelector('[data-bpm-value]').value) || 120;
           }
           addRow(nextBeat, lastBpm);
+        });
+        const detectButton = modal.element.querySelector('#cs-detect-bpm');
+        const detectResult = modal.element.querySelector('#cs-bpm-detect-result');
+        const useDetectedBpm = (value, sourceLabel) => {
+          const bpm = Math.max(0.01, Math.round(Number(value) * 100) / 100);
+          if (!Number.isFinite(bpm)) return;
+          let target = [...rows.querySelectorAll('[data-bpm-row]')].find(row => {
+            try { return Math.abs(beatValue(parseBeat(row.querySelector('[data-bpm-beat]').value))) < 1e-7; }
+            catch { return false; }
+          });
+          if (!target) {
+            addRow(0, bpm);
+            target = rows.lastElementChild;
+          }
+          target.querySelector('[data-bpm-value]').value = String(bpm);
+          app.toast(`已填入 ${sourceLabel}：${bpm} BPM。点击“应用设置”后生效。`, 'info', 2600);
+        };
+        detectButton?.addEventListener('click', async () => {
+          if (!app.media.audioBuffer) {
+            app.toast('当前项目没有可分析的音乐，请先导入音乐。', 'warn', 2800);
+            return;
+          }
+          const original = detectButton.innerHTML;
+          detectButton.disabled = true;
+          detectButton.innerHTML = '分析音乐中…';
+          detectResult.hidden = true;
+          await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+          try {
+            const result = detectBpmFromAudioBuffer(app.media.audioBuffer);
+            if (!modal.element.isConnected) return;
+            const confidence = Math.round(result.confidence * 100);
+            detectResult.innerHTML = `<div class="bpm-detect-main"><strong>${result.bpm.toFixed(2)} BPM</strong><span>置信度 ${confidence}% · 可在下方微调后应用</span></div>
+              <div class="bpm-detect-actions">
+                <button type="button" class="mini-btn" data-bpm-use="${result.bpm}">采用 ${result.bpm.toFixed(2)}</button>
+                <button type="button" class="mini-btn" data-bpm-use="${(result.bpm * 2).toFixed(2)}">×2 → ${(result.bpm * 2).toFixed(2)}</button>
+                <button type="button" class="mini-btn" data-bpm-use="${(result.bpm / 2).toFixed(2)}">÷2 → ${(result.bpm / 2).toFixed(2)}</button>
+              </div>`;
+            detectResult.hidden = false;
+            app.toast(`检测到 ${result.bpm.toFixed(2)} BPM（置信度 ${confidence}%）。`, 'success', 2600);
+          } catch (error) {
+            console.error(error);
+            if (modal.element.isConnected) {
+              detectResult.innerHTML = `<div class="bpm-detect-main"><span>${escapeHtml(error.message || 'BPM 检测失败')}</span></div>`;
+              detectResult.hidden = false;
+            }
+            app.toast(`BPM 检测失败：${error.message}`, 'error', 3600);
+          } finally {
+            if (detectButton.isConnected) {
+              detectButton.disabled = false;
+              detectButton.innerHTML = original;
+            }
+          }
+        });
+        detectResult.addEventListener('click', event => {
+          const button = event.target.closest('[data-bpm-use]');
+          if (!button) return;
+          const value = Number(button.dataset.bpmUse);
+          const label = button.textContent.trim();
+          useDetectedBpm(value, label);
         });
         rows.addEventListener('click', event => {
           const remove = event.target.closest('[data-remove-bpm]');
@@ -4349,7 +4708,7 @@ export class App {
               <div>
                 <div class="eyebrow">TOOL FOR MAPPERS</div>
                 <h2>Better Phigros Editor</h2>
-                <p>BPE 0.1.0 — 用 BAE 式动效工作区制作 Phigros 谱面。判定线是图层，事件是关键帧，音符与判定线事件都在同一个合成里预览。</p>
+                <p>BPE 0.2.0 — 用 BAE 式动效工作区制作 Phigros 谱面。判定线是图层，事件是关键帧，音符与判定线事件都在同一个合成里预览。</p>
               </div>
             </div>
             <p>功能实现参考了两个公开项目的思想与交互方式：</p>
@@ -4612,6 +4971,96 @@ export class App {
     }
   }
 
+  imagePreviewDataUrl(image, maxWidth = 220, maxHeight = 84) {
+    if (!image) return '';
+    try {
+      const width = Math.max(1, image.naturalWidth || 1);
+      const height = Math.max(1, image.naturalHeight || 1);
+      const factor = Math.min(1, maxWidth / width, maxHeight / height);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(width * factor));
+      canvas.height = Math.max(1, Math.round(height * factor));
+      canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL('image/png');
+    } catch {
+      return '';
+    }
+  }
+
+  async importNoteSkinFile(file) {
+    if (!this.projectId || !file) return;
+    try {
+      this.showBusy('正在导入音符材质包', file.name);
+      const blob = file.slice(0, file.size, file.type || 'application/zip');
+      const skin = await this.loadNoteSkinBlob(blob, file.name);
+      this.media.noteSkinBlob = blob;
+      this.media.noteSkin = skin;
+      this.media.noteSkinName = skin.meta.name;
+      this.mediaDirty = true;
+      this.markDirty();
+      this.finishChartChange();
+      await this.saveCurrent({ auto: false, media: true, silent: true });
+      this.toast(`已导入音符材质「${skin.meta.name}」：${Object.keys(skin.images).length} 张图片。`, 'success', 2800);
+    } catch (error) {
+      console.error(error);
+      this.toast(`音符材质包导入失败：${error.message}`, 'error', 5200);
+    } finally {
+      this.hideBusy();
+    }
+  }
+
+  async clearNoteSkin() {
+    if (!this.projectId) return;
+    this.media.noteSkinBlob = null;
+    this.media.noteSkin = null;
+    this.media.noteSkinName = '';
+    this.mediaDirty = true;
+    this.markDirty();
+    this.finishChartChange();
+    await this.saveCurrent({ auto: false, media: true, silent: true });
+    this.toast('已清除当前项目的音符材质。', 'info', 2200);
+  }
+
+  openNoteSkinModal() {
+    const skin = this.media.noteSkin;
+    const emptyBody = '<div class="hint-box compact"><p>还没有为当前项目导入音符材质。导入后，查看器会在 Tap / Drag / Flick / Hold 上使用材质包图片；缺少双押变体时会回退到普通图片。</p></div>';
+    const imageCards = skin
+      ? [['click', 'Tap'], ['clickMh', 'Tap 双押'], ['drag', 'Drag'], ['flick', 'Flick'], ['hold', 'Hold'], ['holdMh', 'Hold 双押'], ['hitFx', '打击特效']]
+        .filter(([key]) => skin.images[key])
+        .map(([key, label]) => {
+          const preview = this.imagePreviewDataUrl(skin.images[key]);
+          return `<div class="note-skin-card"><div class="note-skin-preview">${preview ? `<img src="${preview}" alt="">` : icon('image', 24)}</div><strong>${escapeHtml(label)}</strong><span>${escapeHtml(skin.imageNames?.[key] ?? skin.images[key].name ?? key)}</span></div>`;
+        }).join('')
+      : '';
+    const body = skin ? `
+      <div class="note-skin-info">
+        <div class="eyebrow">音符材质 / NOTE RESOURCE PACK</div>
+        <h2>${escapeHtml(skin.meta.name)}</h2>
+        <p class="note-skin-byline">${escapeHtml(skin.meta.author || '未署名作者')}${skin.meta.description ? ` · ${escapeHtml(skin.meta.description)}` : ''}</p>
+        <p class="modal-tip">格式：Phira / prpr ZIP · 文件：${escapeHtml(this.media.noteSkinName || skin.fileName || '')} · Hold 头部/尾部 atlas：${skin.meta.holdAtlas.map(value => Math.round(value)).join(' / ')} px</p>
+        <div class="note-skin-grid">${imageCards}</div>
+      </div>
+    ` : emptyBody;
+    this.openModal({
+      title: '音符材质', subtitle: 'Phira / prpr ZIP 资源包', iconName: 'star', size: 'wide', body,
+      footer: `<span class="modal-footer-left">材质包保存在当前项目中，不写入 RPE JSON；替换音乐/曲绘不会影响它。</span>
+        <button type="button" class="btn btn-quiet" data-note-skin-close>关闭</button>
+        ${skin ? '<button type="button" class="btn btn-danger" data-note-skin-clear>清除材质</button>' : ''}
+        <button type="button" class="btn btn-primary" data-note-skin-import>${icon('upload', 13)} ${skin ? '替换材质包' : '导入材质包'}</button>`,
+      onMount: (modal, app) => {
+        modal.element.querySelector('[data-note-skin-close]')?.addEventListener('click', () => app.closeModal());
+        modal.element.querySelector('[data-note-skin-import]')?.addEventListener('click', () => {
+          app.closeModal();
+          app.els.fileNoteSkin.click();
+        });
+        modal.element.querySelector('[data-note-skin-clear]')?.addEventListener('click', async () => {
+          app.closeModal();
+          await app.clearNoteSkin();
+        });
+      },
+    });
+  }
+
   /* ---------------------------------------------------------------------- */
   /* Import / export                                                        */
   /* ---------------------------------------------------------------------- */
@@ -4763,11 +5212,127 @@ export class App {
     }
   }
 
-  exportJson() {
+  openExportModal(format = 'pez') {
+    if (!this.project) return;
+    const baseName = safeFileName(this.chart.META.name, 'chart');
+    const stats = chartStats(this.chart);
+    const playTime = formatTimecode(this.currentTime);
+    const aspect = this.prefs.viewerAspect === 4 / 3 ? '4:3' : this.prefs.viewerAspect === 16 / 9 ? '16:9' : '3:2';
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const pngSize = aspect === '4:3' ? [1200, 900] : aspect === '16:9' ? [1350, 759] : [1350, 900];
+    const definitions = {
+      json: {
+        label: 'RPE JSON', iconName: 'file', extension: '.json', description: '仅导出谱面数据，适合 RPE / RPE Next 编辑器继续编辑。',
+        info: [
+          `谱面：${this.chart.META.name || '未命名谱面'}`,
+          `${stats.lines} 条判定线 · ${stats.notes} 个音符 · ${stats.events} 个事件`,
+          `不包含音频与曲绘；导出前会移除编辑器内部字段`,
+          `格式：RPE JSON（由 RPE Next 谱面结构导出）`,
+        ],
+      },
+      pez: {
+        label: 'PEZ 工程包', iconName: 'upload', extension: '.pez', description: '将谱面、音乐与曲绘打包为一个可携带的工程包。',
+        info: [
+          `谱面：${this.chart.META.name || '未命名谱面'} · ${stats.lines} 线 / ${stats.notes} 音符 / ${stats.events} 事件`,
+          `音乐：${this.media.audioName || '无（可不包含）'}`,
+          `曲绘：${this.media.backgroundName || '无（可不包含）'}`,
+          `打包内容：chart.json、info.txt、已选素材`,
+        ],
+      },
+      png: {
+        label: '当前帧 PNG', iconName: 'image', extension: '.png', description: '导出当前播放头位置的纯舞台画面，适合作为封面或预览图。',
+        info: [
+          `时间点：${playTime}（拍 ${formatNumber(this.tempo.beat(this.currentTime), 2)}）`,
+          `舞台：${aspect} · 逻辑 ${pngSize[0]} × ${pngSize[1]} · 输出 ${Math.round(pngSize[0] * dpr)} × ${Math.round(pngSize[1] * dpr)}`,
+          '仅舞台画面，不包含编辑器界面、选框和参考网格',
+          '使用当前播放头所在帧',
+        ],
+      },
+    };
+    let active = definitions[format] ? format : 'pez';
+    const card = (key, definition) => `<button type="button" class="export-format-card ${key === active ? 'is-active' : ''}" data-export-format="${key}">
+      <span class="export-format-icon">${icon(definition.iconName, 18)}</span>
+      <span><strong>${definition.label}</strong><small>${definition.description}</small></span>
+      <span class="export-format-check">${key === active ? icon('check', 15) : ''}</span>
+    </button>`;
+    const body = `
+      <div class="export-layout">
+        <div class="export-formats" role="tablist" aria-label="导出格式">
+          ${Object.entries(definitions).map(([key, definition]) => card(key, definition)).join('')}
+          <p class="modal-tip">导出格式在确认前不会写入文件。RPE JSON 与本应用的谱面模型兼容；PEZ 额外携带音频与曲绘。</p>
+        </div>
+        <div class="export-detail">
+          <div class="eyebrow">即将导出 / EXPORT PREVIEW</div>
+          <h2 id="export-modal-title"></h2>
+          <ul class="export-info-list" id="export-modal-info"></ul>
+          <div class="export-options" id="export-modal-options">
+            <label class="check-field"><input type="checkbox" data-export-option="audio" checked ${this.media.audioBlob ? '' : 'disabled'}><span>包含音乐${this.media.audioName ? `（${escapeHtml(this.media.audioName)}）` : '（当前无音乐）'}</span></label>
+            <label class="check-field"><input type="checkbox" data-export-option="background" checked ${this.media.backgroundBlob ? '' : 'disabled'}><span>包含曲绘${this.media.backgroundName ? `（${escapeHtml(this.media.backgroundName)}）` : '（当前无曲绘）'}</span></label>
+          </div>
+          <label class="field export-file-field"><span class="field-label">文件名</span><span class="field-control"><input class="input mono" id="export-file-name" value="${escapeHtml(baseName)}.pez" autocomplete="off"></span></label>
+          <p class="modal-tip" id="export-modal-note"></p>
+        </div>
+      </div>
+    `;
+    const footer = `<span class="modal-footer-left">请在确认弹窗中选择格式并核对内容。</span>
+      <button type="button" class="btn btn-quiet" data-export-cancel>取消</button>
+      <button type="button" class="btn btn-primary" data-export-confirm>${icon('upload', 13)} 确认导出</button>`;
+    this.openModal({
+      title: '导出', subtitle: this.chart.META.name || '未命名谱面', iconName: 'upload', size: 'wide', body, footer,
+      onMount: (modal, app) => {
+        const root = modal.element;
+        const nameInput = root.querySelector('#export-file-name');
+        const options = root.querySelector('#export-modal-options');
+        const applyFormat = next => {
+          active = definitions[next] ? next : 'pez';
+          const definition = definitions[active];
+          root.querySelectorAll('[data-export-format]').forEach(button => {
+            const isActive = button.dataset.exportFormat === active;
+            button.classList.toggle('is-active', isActive);
+            const check = button.querySelector('.export-format-check');
+            if (check) check.innerHTML = isActive ? icon('check', 15) : '';
+          });
+          root.querySelector('#export-modal-title').textContent = definition.label;
+          root.querySelector('#export-modal-info').innerHTML = definition.info.map(line => `<li>${escapeHtml(line)}</li>`).join('');
+          options.style.display = active === 'pez' ? '' : 'none';
+          root.querySelector('[data-export-confirm]').innerHTML = `${icon('upload', 13)} 确认导出 ${definition.extension}`;
+          const raw = String(nameInput.value || baseName).replace(/\.(json|pez|png)$/i, '');
+          nameInput.value = `${raw || baseName}${definition.extension}`;
+          root.querySelector('#export-modal-note').textContent = active === 'pez'
+            ? '导出前可取消勾选素材；取消素材只影响本工程包，不会删除项目内的素材。'
+            : active === 'json'
+              ? 'RPE JSON 不携带音频和曲绘，请自行保存素材或在两个项目间传输 PEZ。'
+              : 'PNG 使用当前舞台与播放头位置生成一张静态图片。';
+        };
+        root.querySelectorAll('[data-export-format]').forEach(button => button.addEventListener('click', () => applyFormat(button.dataset.exportFormat)));
+        root.querySelector('[data-export-cancel]')?.addEventListener('click', () => app.closeModal());
+        root.querySelector('[data-export-confirm]')?.addEventListener('click', async () => {
+          let filename = String(nameInput.value || '').trim();
+          const extension = definitions[active].extension;
+          filename = (filename.replace(/\.(json|pez|png)$/i, '') || baseName) + extension;
+          const optionsData = {
+            fileName: filename,
+            includeAudio: Boolean(root.querySelector('[data-export-option="audio"]')?.checked),
+            includeBackground: Boolean(root.querySelector('[data-export-option="background"]')?.checked),
+          };
+          app.lastExportFormat = active;
+          app.closeModal();
+          if (active === 'json') app.exportJson(optionsData);
+          else if (active === 'pez') await app.exportPez(optionsData);
+          else await app.exportFrame(optionsData);
+        });
+        applyFormat(active);
+      },
+    });
+  }
+
+  exportJson(options = {}) {
     if (!this.project) return;
     try {
       const text = serializeChart(this.chart);
-      const filename = `${safeFileName(this.chart.META.name)}.json`;
+      const requested = options.fileName ? safeFileName(baseFileName(options.fileName), 'chart.json') : '';
+      let filename = requested || `${safeFileName(this.chart.META.name)}.json`;
+      if (!filename.toLowerCase().endsWith('.json')) filename += '.json';
       downloadBlob(new Blob([text], { type: 'application/json;charset=utf-8' }), filename);
       this.toast(`已导出 ${filename}`, 'success', 2200);
     } catch (error) {
@@ -4775,7 +5340,7 @@ export class App {
     }
   }
 
-  async exportPez() {
+  async exportPez(options = {}) {
     if (!this.project) return;
     try {
       this.showBusy('正在打包 PEZ', '写入谱面、音乐与曲绘…');
@@ -4784,14 +5349,16 @@ export class App {
       const reserved = new Set(['chart.json', 'info.txt']);
       let audioEntry = null;
       let pictureEntry = null;
-      if (this.media.audioBlob) {
+      const includeAudio = options.includeAudio !== false;
+      const includeBackground = options.includeBackground !== false;
+      if (includeAudio && this.media.audioBlob) {
         let name = safeFileName(baseFileName(this.media.audioName || this.chart.META.song || 'song.wav'), 'song.wav');
         while (reserved.has(name.toLowerCase())) name = `audio-${name}`;
         reserved.add(name.toLowerCase());
         files.set(name, new Uint8Array(await this.media.audioBlob.arrayBuffer()));
         audioEntry = name;
       }
-      if (this.media.backgroundBlob) {
+      if (includeBackground && this.media.backgroundBlob) {
         let name = safeFileName(baseFileName(this.media.backgroundName || this.chart.META.background || this.chart.META.illustration || 'cover.png'), 'cover.png');
         while (reserved.has(name.toLowerCase())) name = `image-${name}`;
         reserved.add(name.toLowerCase());
@@ -4811,7 +5378,9 @@ export class App {
       if (this.chart.META.charter) infoLines.push(`Charter: ${String(this.chart.META.charter).replace(/\r?\n/g, ' ')}`);
       files.set('info.txt', new TextEncoder().encode(`${infoLines.join('\n')}\n`));
       const blob = writeZip(files);
-      const filename = `${safeFileName(this.chart.META.name)}.pez`;
+      const requested = options.fileName ? safeFileName(baseFileName(options.fileName), 'chart.pez') : '';
+      let filename = requested || `${safeFileName(this.chart.META.name)}.pez`;
+      if (!filename.toLowerCase().endsWith('.pez')) filename += '.pez';
       downloadBlob(blob, filename);
       this.hideBusy();
       this.toast(`已导出 ${filename}（${(blob.size / 1024 / 1024).toFixed(1)} MB）`, 'success', 2600);
@@ -4822,7 +5391,7 @@ export class App {
     }
   }
 
-  async exportFrame() {
+  async exportFrame(options = {}) {
     if (!this.project || !this.viewer) return;
     const holder = document.createElement('div');
     holder.style.cssText = 'position:fixed;left:-20000px;top:0;width:1350px;height:900px;pointer-events:none;opacity:0;';
@@ -4852,7 +5421,9 @@ export class App {
       this.view = previousView;
       const blob = await new Promise(resolve => output.toBlob(resolve, 'image/png'));
       if (!blob) throw new Error('无法生成 PNG 图像');
-      const filename = `${safeFileName(this.chart.META.name)}-${Math.round(this.currentTime * 1000)}ms.png`;
+      const requested = options.fileName ? safeFileName(baseFileName(options.fileName), 'frame.png') : '';
+      let filename = requested || `${safeFileName(this.chart.META.name)}-${Math.round(this.currentTime * 1000)}ms.png`;
+      if (!filename.toLowerCase().endsWith('.png')) filename += '.png';
       downloadBlob(blob, filename);
       this.toast(`已导出当前帧 ${filename}（${sw}×${sh}）`, 'success', 2400);
     } catch (error) {

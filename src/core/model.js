@@ -138,6 +138,7 @@ export function createLine(name = '判定线', label) {
     _id: uid('ln'),
     _visible: true,
     _locked: false,
+    _pinned: false,
     _label: label ?? 'red',
   };
 }
@@ -157,6 +158,7 @@ export function createNote(type = 1, beat = 0, positionX = 0, endBeat = beat, op
     yOffset: 0,
     visibleTime: 999999,
     alpha: 255,
+    rotation: 0,
     _id: uid('nt'),
     ...options,
   };
@@ -240,6 +242,7 @@ function normalizeNote(raw, lineIndex, noteIndex) {
   note.yOffset = numeric(note.yOffset, 0);
   note.visibleTime = numeric(note.visibleTime, 999999);
   note.alpha = numeric(note.alpha, 255);
+  note.rotation = numeric(note.rotation, 0);
   if (!note._id) note._id = uid('nt');
   return note;
 }

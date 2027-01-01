@@ -259,6 +259,17 @@ export class TimelineView {
       };
       return;
     }
+    if (row.kind === 'noteProperty') {
+      this.app.selectNote(row.note.raw._id, { lineId: row.lineId });
+      if (row.line._locked) return;
+      const before = this.app.beginChartDrag();
+      this.drag = {
+        type: 'note-value', pointerId: event.pointerId, before, noteId: row.note.raw._id,
+        lineId: row.lineId, field: row.field, startX: event.clientX,
+        valueStart: Number(row.note.raw[row.field.property] ?? 0), moved: false,
+      };
+      return;
+    }
     if (row.kind === 'property') {
       const hit = this.hitEvent(row, point.x);
       if (!hit) {
@@ -334,6 +345,23 @@ export class TimelineView {
       }
       this.app.liveChartChange(drag.lineId);
       this.app.invalidateAll();
+      return;
+    }
+    if (drag.type === 'note-value') {
+      const delta = event.clientX - drag.startX;
+      if (!drag.moved && Math.abs(delta) < 2) return;
+      drag.moved = true;
+      const field = drag.field;
+      let next = drag.valueStart + delta * field.sensitivity * (event.shiftKey ? 4 : 1);
+      if (field.integer) next = Math.round(next);
+      else next = Math.round(next * 100) / 100;
+      if (field.min !== undefined) next = Math.max(field.min, next);
+      if (field.max !== undefined) next = Math.min(field.max, next);
+      const found = this.app.findNote(drag.noteId);
+      if (!found) return;
+      found.note[field.property] = next;
+      this.app.liveChartChange(drag.lineId);
+      this.app.invalidateAll();
     }
   }
 
@@ -348,7 +376,9 @@ export class TimelineView {
     }
     if (drag.moved && !cancelled) {
       this.app.sortLineTracks?.(drag.line);
-      const label = drag.type.startsWith('note') ? '移动音符时间' : '调整关键帧';
+      const label = drag.type === 'note-value'
+        ? `调整音符${drag.field.label}`
+        : drag.type.startsWith('note') ? '移动音符时间' : '调整关键帧';
       this.app.commitChartDrag(label, drag.before, drag.lineId);
     } else {
       this.app.cancelChartDrag(drag.before, drag.lineId);
@@ -387,7 +417,8 @@ export class TimelineView {
       this.hoverEventId = next;
       this.app.invalidateTimeline();
     }
-    if (this.hoverEventId) this.canvas.style.cursor = 'pointer';
+    if (row?.kind === 'noteProperty') this.canvas.style.cursor = 'ew-resize';
+    else if (this.hoverEventId) this.canvas.style.cursor = 'pointer';
     else this.canvas.style.cursor = '';
   }
 
@@ -657,6 +688,8 @@ export class TimelineView {
         this.drawLineRow(ctx, row, y, tokens);
       } else if (row.kind === 'notes') {
         this.drawNoteRow(ctx, row, y, tokens);
+      } else if (row.kind === 'noteProperty') {
+        this.drawNotePropertyRow(ctx, row, y, tokens);
       } else if (row.kind === 'property') {
         this.drawPropertyRow(ctx, row, y, tokens);
       }
@@ -728,6 +761,45 @@ export class TimelineView {
     }
   }
 
+  drawNotePropertyRow(ctx, row, y, tokens) {
+    const app = this.app;
+    const note = row.note.raw;
+    const field = row.field;
+    const value = Number(note[field.property] ?? 0);
+    const color = NOTE_COLORS[note.type] ?? '#8acbff';
+    const startX = this.px(row.note.startSeconds);
+    const endX = this.px(row.note.endSeconds);
+    const yCenter = y + ROW_HEIGHT / 2;
+    ctx.save();
+    ctx.fillStyle = rgba(color, 0.035);
+    ctx.fillRect(0, y + 1, this.width, ROW_HEIGHT - 2);
+    if (Number(note.type) === 2) {
+      const left = Math.min(startX, endX);
+      const width = Math.max(3, Math.abs(endX - startX));
+      if (Math.max(startX, endX) >= -24 && Math.min(startX, endX) <= this.width + 24) {
+        roundedRect(ctx, left, yCenter - 3, width, 6, 3);
+        ctx.fillStyle = rgba(color, 0.16);
+        ctx.fill();
+        ctx.strokeStyle = rgba(color, 0.35);
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    }
+    if (startX >= -12 && startX <= this.width + 12) {
+      diamond(ctx, startX, yCenter, 3.4, rgba(color, row.line._locked ? 0.35 : 0.78));
+    }
+    if (Math.min(startX, endX) <= this.width + 12 && Math.max(startX, endX) >= -12) {
+      const text = `${field.label}  ${formatValue(value)}`;
+      const textX = clamp(startX + 9, 8, Math.max(8, this.width - 110));
+      ctx.font = '10px "Cascadia Mono", Consolas, monospace';
+      ctx.fillStyle = app.previewMode ? rgba(tokens.dim, 0.7) : rgba(tokens.bright, 0.86);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, textX, yCenter + 0.5);
+    }
+    ctx.restore();
+  }
+
   drawPropertyRow(ctx, row, y, tokens) {
     const app = this.app;
     const selectedSet = app.selection.kind === 'events' ? app.selection.eventIds : null;
@@ -738,48 +810,98 @@ export class TimelineView {
       ctx.fillStyle = rgba(color, 0.05);
       ctx.fillRect(0, y + 1, this.width, ROW_HEIGHT - 2);
     }
+    // Keep contiguous RPE events together as one visual block. A block break
+    // is stored on the following event by the explicit "切分" command.
+    const groups = [];
+    let current = null;
     for (const entry of row.events) {
-      const x1 = this.px(entry.startSeconds);
-      const x2 = this.px(entry.endSeconds);
-      if (Math.max(x1, x2) < -20 || Math.min(x1, x2) > this.width + 20) continue;
-      const event = entry.event;
-      const selected = selectedSet?.has(event._id);
-      const hovered = this.hoverEventId === event._id;
-      const left = Math.min(x1, x2);
-      const width = Math.max(3, Math.abs(x2 - x1));
-      const top = y + 7;
-      const height = 14;
+      if (!current || entry.event._blockStart || entry.startSeconds > current.end + 1e-6) {
+        current = { events: [entry], start: Math.min(entry.startSeconds, entry.endSeconds), end: Math.max(entry.startSeconds, entry.endSeconds) };
+        groups.push(current);
+      } else {
+        current.events.push(entry);
+        current.end = Math.max(current.end, entry.startSeconds, entry.endSeconds);
+      }
+    }
+    const top = y + 7;
+    const height = 14;
+    for (const [groupIndex, group] of groups.entries()) {
+      const groupX1 = this.px(group.start);
+      const groupX2 = this.px(group.end);
+      if (Math.max(groupX1, groupX2) < -24 || Math.min(groupX1, groupX2) > this.width + 24) continue;
+      const selected = selectedSet ? group.events.some(entry => selectedSet.has(entry.event._id)) : false;
+      const hovered = group.events.some(entry => this.hoverEventId === entry.event._id);
+      const gap = 2;
+      const left = Math.min(groupX1, groupX2) + (groupIndex > 0 ? gap : 0);
+      const right = Math.max(groupX1, groupX2) - (groupIndex < groups.length - 1 ? gap : 0);
+      const width = Math.max(3, right - left);
       ctx.save();
       roundedRect(ctx, left, top, width, height, 4);
-      ctx.fillStyle = rgba(color, selected ? 0.62 : hovered ? 0.38 : 0.24);
+      ctx.fillStyle = rgba(color, selected ? 0.42 : hovered ? 0.32 : 0.22);
       ctx.fill();
-      ctx.strokeStyle = selected ? '#ffffff' : rgba(color, selected ? 0.95 : 0.55);
-      ctx.lineWidth = selected ? 1.4 : 1;
+      ctx.strokeStyle = selected ? 'rgba(255,255,255,.82)' : rgba(color, selected ? 0.9 : 0.48);
+      ctx.lineWidth = selected ? 1.2 : 1;
       ctx.stroke();
-      // A miniature curve gives a quick sense of the animation.
-      if (width >= 22 && event.start !== event.end && Number.isFinite(Number(event.start)) && Number.isFinite(Number(event.end))) {
+      // Faint per-segment curves make the enclosed keyframes legible without
+      // visually dividing the block into separate cells.
+      for (const entry of group.events) {
+        const event = entry.event;
+        if (!(width >= 22) || event.start === event.end
+          || !Number.isFinite(Number(event.start)) || !Number.isFinite(Number(event.end))) continue;
+        const x1 = Math.min(this.px(entry.startSeconds), this.px(entry.endSeconds));
+        const x2 = Math.max(this.px(entry.startSeconds), this.px(entry.endSeconds));
+        const segmentWidth = Math.max(1, x2 - x1);
+        const steps = Math.max(4, Math.min(40, Math.floor(segmentWidth / 4)));
         ctx.beginPath();
-        const steps = Math.max(4, Math.min(40, Math.floor(width / 4)));
         for (let index = 0; index <= steps; index++) {
           const progress = index / steps;
-          const eased = typeof event.start === 'number' && typeof event.end === 'number' ? eventEasing(event, progress) : 0;
-          const px = left + width * progress;
+          const eased = eventEasing(event, progress);
+          const px = x1 + segmentWidth * progress;
           const py = top + height - 3 - clamp(eased, -0.1, 1.1) * (height - 6);
           if (index === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
         }
-        ctx.strokeStyle = rgba(color, selected ? 0.95 : 0.65);
+        ctx.strokeStyle = rgba(color, selectedSet?.has(event._id) ? 0.95 : 0.62);
         ctx.lineWidth = 1;
         ctx.stroke();
       }
-      diamond(ctx, x1, y + ROW_HEIGHT / 2, selected ? 4.5 : 3.6, selected ? tokens.accent : tokens.keyframe);
-      diamond(ctx, x2, y + ROW_HEIGHT / 2, selected ? 4.5 : 3.6, selected ? tokens.accent : tokens.keyframe);
-      if (selected && width > 70) {
-        ctx.font = '10px "Cascadia Mono", Consolas, monospace';
-        ctx.fillStyle = 'rgba(255,255,255,.92)';
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(`${formatValue(event.start)} → ${formatValue(event.end)}`, left + 8, top + height / 2);
+      if (this.hoverEventId && group.events.some(entry => entry.event._id === this.hoverEventId)) {
+        const hoveredEntry = group.events.find(entry => entry.event._id === this.hoverEventId);
+        if (hoveredEntry) {
+          const hx1 = Math.min(this.px(hoveredEntry.startSeconds), this.px(hoveredEntry.endSeconds));
+          const hx2 = Math.max(this.px(hoveredEntry.startSeconds), this.px(hoveredEntry.endSeconds));
+          ctx.fillStyle = 'rgba(255,255,255,.07)';
+          ctx.fillRect(hx1, top, Math.max(1, hx2 - hx1), height);
+        }
+      }
+      const keyframes = new Map();
+      for (const entry of group.events) {
+        const event = entry.event;
+        for (const [seconds, selectedKey] of [[entry.startSeconds, selectedSet?.has(event._id)], [entry.endSeconds, selectedSet?.has(event._id)]]) {
+          const x = Math.round(this.px(seconds) * 2) / 2;
+          const existing = keyframes.get(x);
+          keyframes.set(x, { selected: Boolean(selectedKey) || Boolean(existing?.selected) });
+        }
+      }
+      for (const [x, keyframe] of keyframes) {
+        diamond(ctx, x, y + ROW_HEIGHT / 2, keyframe.selected ? 4.4 : 3.6, keyframe.selected ? tokens.accent : tokens.keyframe);
+      }
+      if (selected) {
+        const selectedEntries = group.events.filter(entry => selectedSet?.has(entry.event._id));
+        if (selectedEntries.length === 1 && width > 70) {
+          const event = selectedEntries[0].event;
+          ctx.font = '10px "Cascadia Mono", Consolas, monospace';
+          ctx.fillStyle = 'rgba(255,255,255,.92)';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(`${formatValue(event.start)} → ${formatValue(event.end)}`, left + 8, top + height / 2);
+        } else if (width > 80) {
+          ctx.font = '10px Inter, "Segoe UI", "Microsoft YaHei", sans-serif';
+          ctx.fillStyle = 'rgba(255,255,255,.78)';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(`${group.events.length} 个关键帧`, left + 8, top + height / 2);
+        }
       }
       ctx.restore();
     }
