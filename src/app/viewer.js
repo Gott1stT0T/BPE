@@ -169,11 +169,6 @@ export class Viewer {
     };
   }
 
-  noteLocalFromScreen(noteRef, clientX, clientY, layout) {
-    const { lineIndex } = noteRef;
-    return this.lineLocalAt(clientX, clientY, lineIndex, layout);
-  }
-
   _bind() {
     this.canvas.addEventListener('pointerdown', event => this._pointerDown(event));
     this.canvas.addEventListener('pointermove', event => this._pointerMove(event));
@@ -212,21 +207,30 @@ export class Viewer {
       this.zoomAt(event.clientX, event.clientY, factor);
       return;
     }
-    if (['tap', 'hold', 'flick', 'drag'].includes(tool)) {
+    const hit = this.pickAt(event.clientX, event.clientY);
+    if (hit?.type !== 'note' && ['tap', 'hold', 'flick', 'drag'].includes(tool)) {
       const type = { tap: 1, hold: 2, flick: 3, drag: 4 }[tool];
       app.placeNoteFromViewer(event.clientX, event.clientY, type);
       return;
     }
 
-    const hit = this.pickAt(event.clientX, event.clientY);
     if (hit?.type === 'note') {
       app.selectNote(hit.noteId, { toggle: event.shiftKey, lineId: hit.lineId });
-      if (app.chart.judgeLineList[hit.lineIndex]?._locked) return;
+      const line = app.chart.judgeLineList[hit.lineIndex];
+      if (line._locked || !app.selection.noteIds.has(hit.noteId)) return;
+      if (app.playing) app.pause();
+      const { note } = hit;
+      const scale = Number(line.father ?? -1) >= 0 ? { x: 1, y: 1 } : this.getLayout().positionScale;
+      const runtime = app.scene.lines[hit.lineIndex];
+      const anchor = hit.part === 'tail' ? note.endTime : note.startTime;
       const before = app.beginChartDrag();
       this.drag = {
         type: 'note', pointerId: event.pointerId, noteId: hit.noteId, lineId: hit.lineId,
         lineIndex: hit.lineIndex, before, moved: false, startX: event.clientX, startY: event.clientY,
-        startPositionX: hit.note.positionX,
+        startPositionX: note.positionX, startAbove: note.above, scale,
+        part: hit.part, angle: hit.angle, layoutScale: hit.scale,
+        startFloor: runtime.floor(app.tempo.seconds(anchor, line.bpmfactor ?? 1)),
+        originalBeat: beatValue(note.startTime),
         startBeat: app.lineBeatAtTime(app.chart.judgeLineList[hit.lineIndex], app.currentTime),
         startDuration: Math.max(0, beatValue(hit.note.endTime) - beatValue(hit.note.startTime)),
       };
@@ -262,7 +266,13 @@ export class Viewer {
     this.pointer.y = event.clientY;
     this.pointer.inside = true;
     const drag = this.drag;
-    if (!drag) return;
+    if (!drag) {
+      if (this.app.previewMode || ['hand', 'zoom'].includes(this.app.tool)) return;
+      const hit = this.pickAt(event.clientX, event.clientY);
+      this.canvas.style.cursor = hit?.part === 'tail' ? 'ns-resize' : hit?.type === 'note' ? 'grab'
+        : this.app.tool === 'select' ? 'default' : 'crosshair';
+      return;
+    }
     if (drag.type === 'pan') {
       this.app.view.viewerPanX = drag.panX + (event.clientX - drag.startX);
       this.app.view.viewerPanY = drag.panY + (event.clientY - drag.startY);
@@ -286,26 +296,33 @@ export class Viewer {
       drag.moved = true;
       const ref = this.app.findNote(drag.noteId);
       if (!ref) return;
-      const layout = this.getLayout();
-      const local = this.noteLocalFromScreen({ lineIndex: ref.lineIndex }, event.clientX, event.clientY, layout);
-      if (!local) return;
-      // Position X and time are both line-local: horizontal drag changes X,
-      // vertical drag solves the note's future hit beat from the line's speed
-      // integral, so the note follows the pointer in the composition.
-      ref.note.positionX = clamp(local.h, -2000, 2000);
-      if (Math.abs(deltaY) > 2) {
-        const runtime = this.app.scene.lines[ref.lineIndex];
-        const line = ref.line;
-        if (runtime) {
-          const targetFloor = runtime.floor(this.app.currentTime) + Math.abs(local.v);
-          let beat = this.app.findBeatForFloor(ref.lineIndex, targetFloor, this.app.currentTime);
-          beat = Math.max(drag.startBeat, this.app.snapLocalBeat(line, beat));
-          ref.note.startTime = fromNumber(beat);
-          if (Number(ref.note.type) === 2) {
-            ref.note.endTime = fromNumber(beat + Math.max(1e-4, drag.startDuration));
-          }
-          ref.note.above = local.v >= 0 ? 1 : 2;
+      // Measure from the grabbed point, not the head. Tail movement follows
+      // the rotated Hold axis; moving the body follows the judge line.
+      const { line, note } = ref;
+      const cos = Math.cos(drag.angle), sin = Math.sin(drag.angle);
+      const dx = (deltaX * cos + deltaY * sin) / drag.layoutScale / drag.scale.x;
+      const dy = (deltaX * sin - deltaY * cos) / drag.layoutScale / drag.scale.y;
+      const speed = Number(note.speed ?? 1);
+      const side = drag.startAbove === 2 ? -1 : 1;
+      const floor = this.app.scene.lines[ref.lineIndex].floor(this.app.currentTime);
+      const distance = (drag.startFloor - floor) * side + (speed ? dy / speed : 0);
+      const tail = drag.part === 'tail';
+      if (!tail) note.positionX = clamp(drag.startPositionX + dx, -2000, 2000);
+      if (speed && (tail || Math.abs(dy * drag.layoutScale * drag.scale.y) > 2)) {
+        const target = floor + (tail ? distance * side : Math.abs(distance));
+        const beat = this.app.snapLocalBeat(line, this.app.findBeatForFloor(ref.lineIndex, target, this.app.currentTime));
+        if (tail) {
+          note.endTime = fromNumber(Math.max(drag.originalBeat + 1 / 19200, drag.startBeat, beat));
+        } else {
+          const start = Math.max(drag.startBeat, beat);
+          note.startTime = fromNumber(start);
+          note.endTime = fromNumber(start + (note.type === 2 ? drag.startDuration : 0));
+          note.above = distance >= 0 ? 1 : 2;
         }
+      } else if (!tail) {
+        note.startTime = fromNumber(drag.originalBeat);
+        note.endTime = fromNumber(drag.originalBeat + drag.startDuration);
+        note.above = drag.startAbove;
       }
       this.app.liveChartChange(ref.line._id);
       this.app.invalidateViewer();
@@ -371,8 +388,8 @@ export class Viewer {
     if (drag.type === 'note') {
       this.canvas.classList.remove('is-dragging');
       if (drag.moved && !cancelled) {
-        this.app.commitChartDrag('移动音符', drag.before, drag.lineId);
-      } else {
+        this.app.commitChartDrag(drag.part === 'tail' ? '调整 Hold 时长' : '移动音符', drag.before, drag.lineId);
+      } else if (drag.moved) {
         this.app.cancelChartDrag(drag.before, drag.lineId);
       }
       this.app.invalidateViewer();
@@ -461,29 +478,31 @@ export class Viewer {
     const layout = this.getLayout();
     const point = this.screenToLogical(clientX, clientY);
     if (point.x < layout.left || point.x > layout.left + layout.stageWidth || point.y < layout.top || point.y > layout.top + layout.stageHeight) return null;
+    let best = null;
     for (let index = this.hitAreas.length - 1; index >= 0; index--) {
       const area = this.hitAreas[index];
       const dx = point.x - area.centerX;
       const dy = point.y - area.centerY;
-      const hitAngle = area.isHold ? area.angle : area.angle + (Number(area.rotation) || 0) * Math.PI / 180;
-      const cos = Math.cos(hitAngle);
-      const sin = Math.sin(hitAngle);
-      const localX = (dx * cos + dy * sin) / area.scale;
-      const localV = (dx * sin - dy * cos) / area.scale;
-      const halfWidth = area.width / 2 + 8 / area.scale;
-      if (Math.abs(localX - area.localX) > halfWidth) continue;
-      if (area.isHold) {
-        const low = Math.min(area.localY, area.tail) - area.height / area.scale;
-        const high = Math.max(area.localY, area.tail) + area.height / area.scale;
-        if (localV < low || localV > high) continue;
-      } else if (Math.abs(localV - area.localY) > Math.max(area.height, 26 / area.scale)) {
-        continue;
-      }
-      return {
+      const angle = area.angle + (area.rotation || 0) * Math.PI / 180;
+      const x = dx * Math.cos(angle) + dy * Math.sin(angle);
+      const y = dx * Math.sin(angle) - dy * Math.cos(angle);
+      // centerX/Y is already the rendered head in canvas CSS pixels.
+      const tail = area.isHold ? (area.tail - area.localY) * area.scale : 0;
+      const padding = Math.max(6, area.height * area.scale / 2 + 3);
+      if (Math.abs(x) > Math.max(6, area.width * area.scale / 2) + 4) continue;
+      const gap = Math.max(0, Math.min(0, tail) - y, y - Math.max(0, tail));
+      if (gap > padding) continue;
+      const resize = area.isHold && Math.abs(y - tail) <= 7 &&
+        (Math.abs(y - tail) < Math.abs(y) || Math.abs(tail) < 1);
+      const score = resize ? -1 : gap + Math.abs(x) * .01 + Math.min(Math.abs(y), 6);
+      if (best && best.score <= score) continue;
+      best = {
         type: 'note', noteId: area.noteId, lineId: area.lineId, lineIndex: area.lineIndex,
-        note: area.note, noteRef: area.noteRef,
+        note: area.note, noteRef: area.noteRef, score, scale: area.scale,
+        part: resize ? 'tail' : 'body', angle: resize ? angle : area.angle,
       };
     }
+    if (best) return best;
     for (const line of [...this.lineStates].reverse()) {
       if (line.hidden) continue;
       const centerX = layout.originX + line.x * layout.scale;
@@ -750,6 +769,17 @@ export class Viewer {
         this.drawSkinNote(ctx, note, skinImage, color, localX, localY, width, height, selected, highlight, pos, fake);
       } else if (type === 2) {
         this.drawHoldNote(ctx, note, color, localX, localY, tailY, width, height, scale, selected, highlight, pos, fake);
+        if (selected && !this.app.previewMode && !this.exportRender) {
+          ctx.save();
+          ctx.translate(localX, localY);
+          ctx.rotate(pos.rotation * Math.PI / 180);
+          const grip = clamp(width * .6, 10, 32);
+          ctx.fillStyle = '#10151d';
+          ctx.fillRect(-grip / 2 - 1, tailY - localY - 3, grip + 2, 6);
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(-grip / 2, tailY - localY - 2, grip, 4);
+          ctx.restore();
+        }
       } else {
         this.drawTapNote(ctx, note, color, localX, localY, width, height, scale, selected, highlight, pos, fake, noteLabel);
       }
@@ -762,7 +792,7 @@ export class Viewer {
         centerX: centerHit.x, centerY: centerHit.y, angle, scale,
         localX: pos.x, localY: pos.y, tail: pos.tail,
         width: 160 * pos.size, height: hitHeight,
-        rotation: pos.rotation || 0, isHold: type === 2, isFake: fake,
+        rotation: (pos.rotation || 0) * (type === 3 && !pos.above ? -1 : 1), isHold: type === 2, isFake: fake,
       });
     }
     ctx.restore();
