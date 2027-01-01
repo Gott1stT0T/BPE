@@ -69,6 +69,7 @@ const THEMES = [
   { id: 'one-dark', name: 'One Dark', colors: ['#21252b', '#61afef', '#e06c75', '#dce1ea'] },
   { id: 'dracula', name: 'Dracula', colors: ['#21222c', '#bd93f9', '#ff79c6', '#f8f8f2'] },
   { id: 'nord', name: 'Nord', colors: ['#2e3440', '#88c0d0', '#ebcb8b', '#eceff4'] },
+  { id: 'endfield', name: '终末地 · Endfield', colors: ['#202020', '#ffef01', '#00d0fd', '#f5f5f2'] },
 ];
 
 const SHORTCUT_GROUPS = [
@@ -4670,7 +4671,7 @@ export class App {
         <div class="prefs-content">
           <section class="prefs-section" data-prefs-panel="appearance" ${section === 'appearance' ? '' : 'hidden'}>
             <h3>界面皮肤</h3>
-            <p>皮肤只改变界面的配色。查看器里的谱面、音符和画布颜色不受界面皮肤影响——这与 BAE 的皮肤原则一致。切换立即生效并保存在本机。</p>
+            <p>皮肤只改变编辑器外观，不影响查看器里的谱面、音符和画布颜色。切换立即生效并保存在本机。</p>
             <div class="theme-grid" id="themeGrid">${this.themeCardsHtml()}</div>
             <p class="modal-tip">参考 BetterEffects 的 BAE / Adobe / VS Code / Codex / Claude / One Dark / Dracula / Nord 配色。BPE 为独立项目，与 Adobe 没有关联。</p>
           </section>
