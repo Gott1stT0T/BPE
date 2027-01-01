@@ -1,0 +1,1006 @@
+// Horizontal timeline: ruler, work area, audio waveform, layer rows,
+// keyframes/events and note markers. It handles selection, dragging and
+// snap-to-beat gestures, mirroring the timeline conventions of the reference
+// workspace while keeping RPE's beat/event model underneath.
+
+import {
+  EVENT_COLORS, EVENT_LABELS, NOTE_COLORS, LABEL_COLORS, NOTE_LABELS,
+  beatValue, fromNumber, formatBeatShort,
+} from '../core/model.js';
+
+const ROW_HEIGHT = 28;
+const RULER_HEIGHT = 30;
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+
+function readTokens() {
+  const style = getComputedStyle(document.documentElement);
+  const read = (name, fallback) => style.getPropertyValue(name).trim() || fallback;
+  return {
+    panel: read('--panel', '#1b1f2e'),
+    surface: read('--surface', '#202537'),
+    field: read('--field', '#141824'),
+    row: read('--row', '#262c40'),
+    rowAlt: read('--row-alt', '#1e2436'),
+    border: read('--border', '#2c3247'),
+    grid: read('--timeline-grid', 'rgba(143,163,212,.10)'),
+    text: read('--text', '#c3c7d3'),
+    bright: read('--text-bright', '#f4f1ea'),
+    dim: read('--text-dim', '#9aa2bb'),
+    accent: read('--accent', '#2fd2b8'),
+    accentDim: read('--accent-dim', '#1b4a4f'),
+    playhead: read('--playhead', '#ff8a3d'),
+    keyframe: read('--keyframe', '#e4ded2'),
+    workArea: read('--work-area', '#3b4563'),
+    success: read('--success', '#4cc38a'),
+  };
+}
+
+function rgba(hex, alpha = 1) {
+  if (typeof hex !== 'string' || !hex.startsWith('#')) return hex;
+  const value = hex.length === 4 ? `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}` : hex;
+  if (value.length < 7) return hex;
+  return `rgba(${parseInt(value.slice(1, 3), 16)},${parseInt(value.slice(3, 5), 16)},${parseInt(value.slice(5, 7), 16)},${alpha})`;
+}
+
+function roundedRect(ctx, x, y, width, height, radius) {
+  const r = Math.max(0, Math.min(radius, Math.abs(width) / 2, Math.abs(height) / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + width, y, x + width, y + height, r);
+  ctx.arcTo(x + width, y + height, x, y + height, r);
+  ctx.arcTo(x, y + height, x, y, r);
+  ctx.arcTo(x, y, x + width, y, r);
+  ctx.closePath();
+}
+
+function formatTime(seconds) {
+  const value = Math.max(0, seconds);
+  const minutes = Math.floor(value / 60);
+  const sec = Math.floor(value % 60);
+  const fractions = Math.floor((value % 1) * 100);
+  return `${minutes}:${String(sec).padStart(2, '0')}.${String(fractions).padStart(2, '0')}`;
+}
+
+function formatShortTime(seconds) {
+  const value = Math.max(0, seconds);
+  return `${Math.floor(value / 60)}:${String(Math.floor(value % 60)).padStart(2, '0')}`;
+}
+
+function formatValue(value) {
+  if (!Number.isFinite(value)) return '—';
+  const abs = Math.abs(value);
+  if (abs >= 1000) return value.toFixed(0);
+  if (abs >= 100) return value.toFixed(0);
+  if (abs >= 10) return value.toFixed(1).replace(/\.0$/, '');
+  return value.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+function diamond(ctx, x, y, radius, fill, stroke = 'rgba(0,0,0,.45)') {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(Math.PI / 4);
+  ctx.fillStyle = fill;
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = 1;
+  ctx.fillRect(-radius, -radius, radius * 2, radius * 2);
+  ctx.strokeRect(-radius + 0.5, -radius + 0.5, radius * 2 - 1, radius * 2 - 1);
+  ctx.restore();
+}
+
+export class TimelineView {
+  constructor({ canvas, ruler, scrollContainer, scrollbar, thumb, app }) {
+    this.canvas = canvas;
+    this.ruler = ruler;
+    this.ctx = canvas.getContext('2d');
+    this.rulerCtx = ruler.getContext('2d');
+    this.scrollContainer = scrollContainer;
+    this.scrollbar = scrollbar;
+    this.thumb = thumb;
+    this.app = app;
+    this.dpr = 1;
+    this.width = 1;
+    this.height = 1;
+    this.rows = [];
+    this.drag = null;
+    this.hoverEventId = null;
+    this.lastDraw = 0;
+    this._bind();
+  }
+
+  _bind() {
+    this.canvas.addEventListener('pointerdown', event => this._pointerDown(event, 'tracks'));
+    this.ruler.addEventListener('pointerdown', event => this._pointerDown(event, 'ruler'));
+    this.canvas.addEventListener('pointermove', event => this._pointerMove(event));
+    this.ruler.addEventListener('pointermove', event => this._pointerMove(event));
+    this.canvas.addEventListener('pointerup', event => this._pointerUp(event, false));
+    this.ruler.addEventListener('pointerup', event => this._pointerUp(event, false));
+    this.canvas.addEventListener('pointercancel', event => this._pointerUp(event, true));
+    this.ruler.addEventListener('pointercancel', event => this._pointerUp(event, true));
+    this.canvas.addEventListener('dblclick', event => this._doubleClick(event));
+    this.canvas.addEventListener('wheel', event => this._wheel(event), { passive: false });
+    this.ruler.addEventListener('wheel', event => this._wheel(event, true), { passive: false });
+    this.canvas.addEventListener('pointermove', event => this._hoverMove(event));
+    this.scrollbar.addEventListener('pointerdown', event => this._scrollDown(event));
+    this.scrollbar.addEventListener('pointermove', event => this._scrollMove(event));
+    this.scrollbar.addEventListener('pointerup', event => this._scrollUp(event, false));
+    this.scrollbar.addEventListener('pointercancel', event => this._scrollUp(event, true));
+  }
+
+  get visibleSeconds() {
+    return this.width / this.app.view.timelinePxPerSecond;
+  }
+
+  get totalSeconds() {
+    return Math.max(1, this.app.duration ?? 1);
+  }
+
+  /** Keep the displayed playhead inside the viewport while playing. */
+  ensureTimeVisible(time, { follow = false } = {}) {
+    const view = this.app.view;
+    const visible = this.visibleSeconds;
+    const left = view.timelineScroll;
+    const right = left + visible;
+    const padding = Math.min(0.8, visible * 0.08);
+    if (time < left + padding) {
+      view.timelineScroll = Math.max(0, time - visible * 0.16);
+      return true;
+    }
+    if (time > right - padding) {
+      view.timelineScroll = Math.max(0, time - visible * (follow ? 0.3 : 0.78));
+      return true;
+    }
+    return false;
+  }
+
+  clampScroll() {
+    const view = this.app.view;
+    const max = Math.max(0, this.totalSeconds - this.visibleSeconds);
+    const before = view.timelineScroll;
+    view.timelineScroll = clamp(view.timelineScroll, 0, max);
+    return before !== view.timelineScroll;
+  }
+
+  layout() {
+    const rect = this.canvas.getBoundingClientRect();
+    const rulerRect = this.ruler.getBoundingClientRect();
+    const width = Math.max(1, Math.round(rect.width || rulerRect.width || 1));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    this.rows = this.app.getTimelineRows();
+    const height = Math.max(1, this.rows.length * ROW_HEIGHT);
+    this.width = width;
+    this.height = height;
+    this.dpr = dpr;
+    if (this.canvas.width !== Math.round(width * dpr) || this.canvas.height !== Math.round(height * dpr)) {
+      this.canvas.width = Math.round(width * dpr);
+      this.canvas.height = Math.round(height * dpr);
+      this.canvas.style.height = `${height}px`;
+    }
+    if (this.ruler.width !== Math.round(width * dpr) || this.ruler.height !== Math.round(RULER_HEIGHT * dpr)) {
+      this.ruler.width = Math.round(width * dpr);
+      this.ruler.height = Math.round(RULER_HEIGHT * dpr);
+    }
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.rulerCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    // The horizontal scrollbar may be measured before the browser has laid it
+    // out; the CSS makes it fill the track area after the first frame.
+    this.scrollbarWidth = this.scrollbar.clientWidth || width;
+  }
+
+  px(time) {
+    return (time - this.app.view.timelineScroll) * this.app.view.timelinePxPerSecond;
+  }
+
+  timeAtX(x) {
+    return this.app.view.timelineScroll + x / this.app.view.timelinePxPerSecond;
+  }
+
+  rowAtY(y) {
+    const index = Math.floor(y / ROW_HEIGHT);
+    return this.rows[index] ?? null;
+  }
+
+  _eventPoint(event, target) {
+    const rect = target.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top, rect };
+  }
+
+  _pointerDown(event, area) {
+    if (event.button !== 0) return;
+    this.app.ensureInteractionReady?.();
+    this.layout();
+    const target = area === 'ruler' ? this.ruler : this.canvas;
+    target.focus?.({ preventScroll: true });
+    target.setPointerCapture?.(event.pointerId);
+    const point = this._eventPoint(event, target);
+    if (area === 'ruler') {
+      const time = this.timeAtX(point.x);
+      if (point.y <= 7) {
+        const work = this.app.workArea;
+        const startX = this.px(work.start);
+        const endX = this.px(work.end);
+        let type = null;
+        if (Math.abs(point.x - startX) <= 6) type = 'work-start';
+        else if (Math.abs(point.x - endX) <= 6) type = 'work-end';
+        else if (point.x > startX && point.x < endX) type = 'work-move';
+        if (type) {
+          this.drag = {
+            type, pointerId: event.pointerId, startX: event.clientX,
+            initialStart: work.start, initialEnd: work.end, moved: false,
+          };
+          return;
+        }
+      }
+      this.drag = { type: 'seek', pointerId: event.pointerId };
+      this.app.setCurrentTime(this.app.snapTime(time), { origin: 'timeline' });
+      return;
+    }
+    const row = this.rowAtY(point.y);
+    if (!row) return;
+    const time = this.timeAtX(point.x);
+    if (row.kind === 'line') {
+      this.app.selectLine(row.lineId);
+      return;
+    }
+    if (row.kind === 'notes') {
+      const hit = this.hitNote(row, point.x);
+      if (!hit) {
+        this.app.clearSelection({ keepActiveLine: true });
+        return;
+      }
+      this.app.selectNote(hit.note._id, { toggle: event.shiftKey, lineId: row.lineId });
+      if (row.line._locked) return;
+      const before = this.app.beginChartDrag();
+      this.drag = {
+        type: hit.part === 'end' ? 'note-end' : 'note-move', pointerId: event.pointerId,
+        before, lineId: row.lineId, line: row.line, note: hit.note, part: hit.part,
+        pointerBeat: this.app.lineBeatAtTime(row.line, time),
+        originalStart: beatValue(hit.note.startTime), originalEnd: beatValue(hit.note.endTime),
+        startX: event.clientX, moved: false,
+      };
+      return;
+    }
+    if (row.kind === 'property') {
+      const hit = this.hitEvent(row, point.x);
+      if (!hit) {
+        this.app.focusTrack(row.lineId, row.type, row.layerIndex);
+        return;
+      }
+      this.app.selectEvent(hit.event._id, {
+        toggle: event.shiftKey, lineId: row.lineId, type: row.type, layerIndex: row.layerIndex,
+      });
+      if (row.line._locked) return;
+      const before = this.app.beginChartDrag();
+      this.drag = {
+        type: hit.part === 'start' ? 'event-start' : hit.part === 'end' ? 'event-end' : 'event-move',
+        pointerId: event.pointerId, before, lineId: row.lineId, line: row.line,
+        event: hit.event, pointerBeat: this.app.lineBeatAtTime(row.line, time),
+        originalStart: beatValue(hit.event.startTime), originalEnd: beatValue(hit.event.endTime),
+        startX: event.clientX, moved: false, typeName: row.type, layerIndex: row.layerIndex,
+      };
+      return;
+    }
+  }
+
+  _pointerMove(event) {
+    if (!this.drag) return;
+    const drag = this.drag;
+    if (drag.type === 'seek') {
+      const target = event.currentTarget ?? this.canvas;
+      const point = this._eventPoint(event, target);
+      this.app.setCurrentTime(this.app.snapTime(this.timeAtX(point.x)), { origin: 'timeline' });
+      return;
+    }
+    if (drag.type?.startsWith('work-')) {
+      this._moveWorkArea(event, drag);
+      return;
+    }
+    if (Math.abs(event.clientX - drag.startX) < 1 && !drag.moved) return;
+    drag.moved = true;
+    const target = this.canvas;
+    const point = this._eventPoint(event, target);
+    const time = this.timeAtX(point.x);
+    if (drag.type === 'note-move' || drag.type === 'note-end') {
+      const line = drag.line;
+      const pointerBeat = this.app.lineBeatAtTime(line, time);
+      const delta = pointerBeat - drag.pointerBeat;
+      if (drag.type === 'note-end') {
+        const end = this.app.snapLocalBeat(line, drag.originalEnd + delta);
+        if (end > drag.originalStart + 1e-4) drag.note.endTime = fromNumber(end);
+      } else {
+        const start = this.app.snapLocalBeat(line, drag.originalStart + delta);
+        const duration = drag.originalEnd - drag.originalStart;
+        drag.note.startTime = fromNumber(start);
+        drag.note.endTime = fromNumber(start + duration);
+      }
+      this.app.liveChartChange(drag.lineId);
+      this.app.invalidateAll();
+      return;
+    }
+    if (drag.type.startsWith('event-')) {
+      const line = drag.line;
+      const pointerBeat = this.app.lineBeatAtTime(line, time);
+      const delta = pointerBeat - drag.pointerBeat;
+      if (drag.type === 'event-start') {
+        const start = this.app.snapLocalBeat(line, drag.originalStart + delta);
+        if (start < drag.originalEnd - 1e-4) drag.event.startTime = fromNumber(start);
+      } else if (drag.type === 'event-end') {
+        const end = this.app.snapLocalBeat(line, drag.originalEnd + delta);
+        if (end > drag.originalStart + 1e-4) drag.event.endTime = fromNumber(end);
+      } else {
+        const start = this.app.snapLocalBeat(line, drag.originalStart + delta);
+        const duration = drag.originalEnd - drag.originalStart;
+        drag.event.startTime = fromNumber(start);
+        drag.event.endTime = fromNumber(start + duration);
+      }
+      this.app.liveChartChange(drag.lineId);
+      this.app.invalidateAll();
+    }
+  }
+
+  _pointerUp(event, cancelled) {
+    const drag = this.drag;
+    this.drag = null;
+    if (!drag) return;
+    if (drag.type === 'seek' || drag.type?.startsWith('work-')) {
+      this.app.saveViewSoon();
+      this.app.invalidateTimeline();
+      return;
+    }
+    if (drag.moved && !cancelled) {
+      this.app.sortLineTracks?.(drag.line);
+      const label = drag.type.startsWith('note') ? '移动音符时间' : '调整关键帧';
+      this.app.commitChartDrag(label, drag.before, drag.lineId);
+    } else {
+      this.app.cancelChartDrag(drag.before, drag.lineId);
+    }
+    this.app.invalidateAll();
+  }
+
+  _doubleClick(event) {
+    this.layout();
+    const point = this._eventPoint(event, this.canvas);
+    const row = this.rowAtY(point.y);
+    if (!row) return;
+    if (row.kind === 'property') {
+      const hit = this.hitEvent(row, point.x);
+      if (hit) return;
+      const line = row.line;
+      const beat = this.app.snapLocalBeat(line, this.app.lineBeatAtTime(line, this.timeAtX(point.x)));
+      this.app.addEventAt(row.lineId, row.type, row.layerIndex, beat, 1);
+    } else if (row.kind === 'notes') {
+      const beat = this.app.snapLocalBeat(row.line, this.app.lineBeatAtTime(row.line, this.timeAtX(point.x)));
+      this.app.addNoteAt(row.lineId, 1, beat, 0);
+    }
+  }
+
+  _hoverMove(event) {
+    if (this.drag) return;
+    this.layout();
+    const point = this._eventPoint(event, this.canvas);
+    const row = this.rowAtY(point.y);
+    let next = null;
+    if (row?.kind === 'property') {
+      const hit = this.hitEvent(row, point.x);
+      if (hit) next = hit.event._id;
+    }
+    if (next !== this.hoverEventId) {
+      this.hoverEventId = next;
+      this.app.invalidateTimeline();
+    }
+    if (this.hoverEventId) this.canvas.style.cursor = 'pointer';
+    else this.canvas.style.cursor = '';
+  }
+
+  _wheel(event, rulerOnly = false) {
+    const app = this.app;
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault();
+      const target = event.currentTarget;
+      const point = this._eventPoint(event, target);
+      this.zoomAtPoint(point.x, event.deltaY);
+      return;
+    }
+    if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+      event.preventDefault();
+      const delta = event.deltaX !== 0 ? event.deltaX : event.deltaY;
+      const view = app.view;
+      view.timelineScroll = clamp(view.timelineScroll + delta / view.timelinePxPerSecond, 0, Math.max(0, this.totalSeconds - this.visibleSeconds));
+      app.invalidateTimeline();
+      return;
+    }
+    if (rulerOnly) {
+      event.preventDefault();
+      const view = app.view;
+      view.timelineScroll = clamp(view.timelineScroll + event.deltaY / view.timelinePxPerSecond, 0, Math.max(0, this.totalSeconds - this.visibleSeconds));
+      app.invalidateTimeline();
+    }
+  }
+
+  zoomAtPoint(anchorX, wheelDelta) {
+    const view = this.app.view;
+    const time = this.timeAtX(anchorX);
+    const factor = Math.exp(-wheelDelta * 0.0018);
+    const next = clamp(view.timelinePxPerSecond * factor, 8, 500);
+    view.timelinePxPerSecond = next;
+    view.timelineScroll = Math.max(0, time - anchorX / next);
+    this.clampScroll();
+    this.app.invalidateTimeline();
+    this.app.saveViewSoon();
+    this.app.updateTimelineHeader?.();
+  }
+
+  _moveWorkArea(event, drag) {
+    const app = this.app;
+    const startX = app.view.timelineScroll * app.view.timelinePxPerSecond;
+    void startX;
+    const rect = this.ruler.getBoundingClientRect();
+    const delta = (event.clientX - drag.startX) / app.view.timelinePxPerSecond;
+    if (drag.type === 'work-start') {
+      const value = app.snapTime(drag.initialStart + delta);
+      app.workArea.start = clamp(value, 0, app.workArea.end - 0.05);
+    } else if (drag.type === 'work-end') {
+      const value = app.snapTime(drag.initialEnd + delta);
+      app.workArea.end = clamp(value, app.workArea.start + 0.05, app.duration);
+    } else if (drag.type === 'work-move') {
+      const length = drag.initialEnd - drag.initialStart;
+      let start = app.snapTime(drag.initialStart + delta);
+      start = clamp(start, 0, Math.max(0, app.duration - length));
+      app.workArea.start = start;
+      app.workArea.end = start + length;
+    }
+    this.app.invalidateTimeline();
+    this.app.invalidateTimelineHeader?.();
+    void rect;
+  }
+
+  hitEvent(row, x) {
+    let best = null;
+    for (const entry of row.events) {
+      const startX = this.px(entry.startSeconds);
+      const endX = this.px(entry.endSeconds);
+      const tolerance = 6;
+      if (Math.abs(x - startX) <= tolerance) {
+        const part = endX - startX < 12 ? 'end' : 'start';
+        if (!best || Math.abs(x - startX) < best.distance) best = { event: entry.event, part, distance: Math.abs(x - startX) };
+      }
+      if (Math.abs(x - endX) <= tolerance) {
+        if (!best || Math.abs(x - endX) < best.distance) best = { event: entry.event, part: 'end', distance: Math.abs(x - endX) };
+      }
+    }
+    if (best) return best;
+    for (const entry of row.events) {
+      const startX = this.px(entry.startSeconds);
+      const endX = this.px(entry.endSeconds);
+      if (x >= Math.min(startX, endX) - 2 && x <= Math.max(startX, endX) + 2) return { event: entry.event, part: 'body' };
+    }
+    return null;
+  }
+
+  hitNote(row, x) {
+    let best = null;
+    for (const note of row.notes ?? []) {
+      const startX = this.px(note.startSeconds);
+      const endX = this.px(note.endSeconds);
+      const nearStart = Math.abs(x - startX) <= 5;
+      const nearEnd = note.type === 2 && Math.abs(x - endX) <= 5;
+      if (nearStart) {
+        if (!best || Math.abs(x - startX) < best.distance) best = { note: note.raw, part: 'start', distance: Math.abs(x - startX) };
+      } else if (nearEnd) {
+        if (!best || Math.abs(x - endX) < best.distance) best = { note: note.raw, part: 'end', distance: Math.abs(x - endX) };
+      }
+    }
+    if (best) return best;
+    // A wider hit area for the bar body.
+    for (const note of row.notes ?? []) {
+      const startX = this.px(note.startSeconds);
+      const endX = this.px(note.endSeconds);
+      if (x >= Math.min(startX, endX) - 2 && x <= Math.max(startX, endX) + 2) return { note: note.raw, part: 'body' };
+    }
+    return null;
+  }
+
+  _scrollDown(event) {
+    if (event.button !== 0) return;
+    this.layout();
+    this.scrollbar.setPointerCapture?.(event.pointerId);
+    const rect = this.scrollbar.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const max = Math.max(0, this.totalSeconds - this.visibleSeconds);
+    if (event.target === this.thumb) {
+      this.drag = {
+        type: 'hscroll', pointerId: event.pointerId, startX: event.clientX,
+        startScroll: this.app.view.timelineScroll, max,
+      };
+      return;
+    }
+    const visibleRatio = this.visibleSeconds / this.totalSeconds;
+    const thumbWidth = Math.max(24, this.scrollbarWidth * Math.min(1, visibleRatio));
+    const travel = Math.max(1, this.scrollbarWidth - thumbWidth);
+    const desiredLeft = clamp(x - thumbWidth / 2, 0, travel);
+    this.app.view.timelineScroll = (desiredLeft / travel) * max;
+    this.app.invalidateTimeline();
+    this.app.saveViewSoon();
+    this.drag = {
+      type: 'hscroll', pointerId: event.pointerId, startX: event.clientX,
+      startScroll: this.app.view.timelineScroll, max,
+    };
+  }
+
+  _scrollMove(event) {
+    if (this.drag?.type !== 'hscroll') return;
+    const drag = this.drag;
+    const delta = (event.clientX - drag.startX) / Math.max(1, this.scrollbarWidth) * this.totalSeconds;
+    this.app.view.timelineScroll = clamp(drag.startScroll + delta, 0, drag.max);
+    this.app.invalidateTimeline();
+  }
+
+  _scrollUp(event, cancelled) {
+    if (this.drag?.type === 'hscroll') {
+      this.drag = null;
+      if (!cancelled) this.app.saveViewSoon();
+    }
+  }
+
+  draw() {
+    const app = this.app;
+    this.layout();
+    this.clampScroll();
+    this.rows = app.getTimelineRows();
+    // Recompute height after rows changed in layout().
+    const rowsHeight = Math.max(1, this.rows.length * ROW_HEIGHT);
+    if (this.canvas.height !== Math.round(rowsHeight * this.dpr)) {
+      this.canvas.height = Math.round(rowsHeight * this.dpr);
+      this.canvas.style.height = `${rowsHeight}px`;
+    }
+    this.height = rowsHeight;
+    const ctx = this.ctx;
+    const tokens = readTokens();
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.clearRect(0, 0, this.width, this.height);
+    ctx.fillStyle = tokens.panel;
+    ctx.fillRect(0, 0, this.width, this.height);
+
+    this.drawTrackBackground(ctx, tokens);
+    this.drawGrid(ctx, tokens);
+    this.drawWaveform(ctx);
+    this.drawRows(ctx, tokens);
+    this.drawWorkAreaInTracks(ctx, tokens);
+    this.drawPlayheadTracks(ctx, tokens);
+    this.drawRuler(tokens);
+    this.updateScrollbar();
+  }
+
+  drawTrackBackground(ctx, tokens) {
+    for (const [index, row] of this.rows.entries()) {
+      ctx.fillStyle = row.kind === 'line' ? tokens.surface : index % 2 ? tokens.rowAlt : tokens.panel;
+      ctx.fillRect(0, index * ROW_HEIGHT, this.width, ROW_HEIGHT);
+      ctx.strokeStyle = rgba(tokens.border, 0.45);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, index * ROW_HEIGHT + 0.5);
+      ctx.lineTo(this.width, index * ROW_HEIGHT + 0.5);
+      ctx.stroke();
+    }
+  }
+
+  drawGrid(ctx, tokens) {
+    const app = this.app;
+    const view = app.view;
+    const start = view.timelineScroll;
+    const end = start + this.visibleSeconds;
+    ctx.save();
+    ctx.lineWidth = 1;
+    // Beat grid from the tempo map.
+    const tempo = app.tempo;
+    const avgBpm = tempo.bpmAtSeconds((start + end) / 2);
+    const beatPixels = (60 / avgBpm) * view.timelinePxPerSecond;
+    const step = beatPixels >= 9 ? 1 : beatPixels >= 4.5 ? 2 : 4;
+    let beat = Math.ceil(tempo.beat(start) / step) * step;
+    const lastBeat = tempo.beat(end) + 1;
+    while (beat <= lastBeat) {
+      const time = tempo.seconds(beat);
+      const x = (time - start) * view.timelinePxPerSecond;
+      if (x >= -1 && x <= this.width + 1) {
+        const bar = Math.abs(beat - Math.round(beat / 4) * 4) < 1e-6;
+        ctx.strokeStyle = bar ? rgba(tokens.text, 0.16) : rgba(tokens.text, 0.075);
+        ctx.beginPath();
+        ctx.moveTo(x + 0.5, 0);
+        ctx.lineTo(x + 0.5, this.height);
+        ctx.stroke();
+      }
+      beat += step;
+    }
+    // Second grid.
+    const timeStep = view.timelinePxPerSecond >= 90 ? 1 : view.timelinePxPerSecond >= 40 ? 2 : view.timelinePxPerSecond >= 18 ? 4 : 8;
+    const firstSecond = Math.ceil(start / timeStep) * timeStep;
+    for (let time = firstSecond; time <= end; time += timeStep) {
+      const x = (time - start) * view.timelinePxPerSecond;
+      if (x < 0 || x > this.width) continue;
+      ctx.strokeStyle = rgba(tokens.text, 0.045);
+      ctx.beginPath();
+      ctx.moveTo(x + 0.5, 0);
+      ctx.lineTo(x + 0.5, this.height);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  drawWaveform(ctx) {
+    const app = this.app;
+    const peaks = app.media.audioPeaks;
+    if (!peaks || !peaks.length || app.media.audioDuration <= 0) return;
+    const view = app.view;
+    const start = view.timelineScroll;
+    const end = start + this.visibleSeconds;
+    const peaksPerSecond = peaks.length / app.media.audioDuration;
+    ctx.save();
+    ctx.globalAlpha = 0.12;
+    ctx.fillStyle = '#9fc7ff';
+    const step = 2;
+    for (let x = 0; x < this.width; x += step) {
+      const time = start + x / view.timelinePxPerSecond;
+      const index = Math.floor(time * peaksPerSecond);
+      if (index < 0 || index >= peaks.length) continue;
+      const amplitude = peaks[index];
+      const height = Math.max(1, amplitude * this.height * 0.8);
+      ctx.fillRect(x, (this.height - height) / 2, step - 0.5, height);
+    }
+    ctx.restore();
+    if (start > 1e6) void end;
+  }
+
+  drawRows(ctx, tokens) {
+    const app = this.app;
+    for (const [rowIndex, row] of this.rows.entries()) {
+      const y = rowIndex * ROW_HEIGHT;
+      if (row.kind === 'line') {
+        this.drawLineRow(ctx, row, y, tokens);
+      } else if (row.kind === 'notes') {
+        this.drawNoteRow(ctx, row, y, tokens);
+      } else if (row.kind === 'property') {
+        this.drawPropertyRow(ctx, row, y, tokens);
+      }
+    }
+    void app;
+  }
+
+  drawLineRow(ctx, row, y, tokens) {
+    const app = this.app;
+    const color = LABEL_COLORS[row.line._label] ?? '#5b8def';
+    const startX = this.px(0);
+    const endX = this.px(this.totalSeconds);
+    const left = Math.max(-2, startX);
+    const right = Math.min(this.width + 2, endX);
+    if (right - left < 2) return;
+    ctx.save();
+    ctx.globalAlpha = row.line._locked ? 0.4 : 0.86;
+    roundedRect(ctx, left, y + 6, right - left, 16, 5);
+    ctx.fillStyle = rgba(color, 0.22);
+    ctx.fill();
+    ctx.strokeStyle = rgba(color, 0.34);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    // A thin colour line at the top edge echoes AE's label-coloured layer bar.
+    ctx.fillStyle = rgba(color, 0.8);
+    ctx.fillRect(left, y + 5.5, right - left, 1.5);
+    if (!row.expanded) {
+      for (const entry of row.summaryEvents ?? []) {
+        const x = this.px(entry.startSeconds);
+        if (x < -4 || x > this.width + 4) continue;
+        const c = EVENT_COLORS[entry.type] ?? '#8fa3d9';
+        ctx.fillStyle = rgba(c, 0.7);
+        ctx.fillRect(x - 1, y + 10, 2, 8);
+        const x2 = this.px(entry.endSeconds);
+        if (x2 > -4 && x2 < this.width + 4) ctx.fillRect(x2 - 1, y + 10, 2, 8);
+      }
+    }
+    ctx.restore();
+    void app;
+  }
+
+  drawNoteRow(ctx, row, y, tokens) {
+    const app = this.app;
+    for (const note of row.notes) {
+      const startX = this.px(note.startSeconds);
+      const endX = this.px(note.endSeconds);
+      if (Math.max(startX, endX) < -24 || Math.min(startX, endX) > this.width + 24) continue;
+      const color = NOTE_COLORS[note.raw.type] ?? '#8acbff';
+      const selected = app.selection.kind === 'notes' && app.selection.noteIds.has(note.raw._id);
+      const yCenter = y + ROW_HEIGHT / 2;
+      const alpha = note.raw.isFake ? 0.38 : 0.9;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      if (note.raw.type === 2) {
+        const left = Math.min(startX, endX);
+        const width = Math.max(4, Math.abs(endX - startX));
+        roundedRect(ctx, left, yCenter - 3, width, 6, 3);
+        ctx.fillStyle = rgba(color, selected ? 0.8 : 0.3);
+        ctx.fill();
+        ctx.strokeStyle = rgba(color, selected ? 1 : 0.65);
+        ctx.lineWidth = selected ? 1.4 : 1;
+        ctx.stroke();
+        diamond(ctx, startX, yCenter, 4, selected ? '#ffffff' : color);
+        diamond(ctx, endX, yCenter, 4, selected ? '#ffffff' : color);
+      } else {
+        diamond(ctx, startX, yCenter, selected ? 5 : 4.2, selected ? '#ffffff' : color);
+      }
+      ctx.restore();
+    }
+  }
+
+  drawPropertyRow(ctx, row, y, tokens) {
+    const app = this.app;
+    const selectedSet = app.selection.kind === 'events' ? app.selection.eventIds : null;
+    const color = EVENT_COLORS[row.type] ?? '#8fa3d9';
+    const active = app.activeLineId === row.lineId && app.activeProperty === row.type;
+    // A very quiet lane background for the active property.
+    if (active) {
+      ctx.fillStyle = rgba(color, 0.05);
+      ctx.fillRect(0, y + 1, this.width, ROW_HEIGHT - 2);
+    }
+    for (const entry of row.events) {
+      const x1 = this.px(entry.startSeconds);
+      const x2 = this.px(entry.endSeconds);
+      if (Math.max(x1, x2) < -20 || Math.min(x1, x2) > this.width + 20) continue;
+      const event = entry.event;
+      const selected = selectedSet?.has(event._id);
+      const hovered = this.hoverEventId === event._id;
+      const left = Math.min(x1, x2);
+      const width = Math.max(3, Math.abs(x2 - x1));
+      const top = y + 7;
+      const height = 14;
+      ctx.save();
+      roundedRect(ctx, left, top, width, height, 4);
+      ctx.fillStyle = rgba(color, selected ? 0.62 : hovered ? 0.38 : 0.24);
+      ctx.fill();
+      ctx.strokeStyle = selected ? '#ffffff' : rgba(color, selected ? 0.95 : 0.55);
+      ctx.lineWidth = selected ? 1.4 : 1;
+      ctx.stroke();
+      // A miniature curve gives a quick sense of the animation.
+      if (width >= 22 && event.start !== event.end && Number.isFinite(Number(event.start)) && Number.isFinite(Number(event.end))) {
+        ctx.beginPath();
+        const steps = Math.max(4, Math.min(40, Math.floor(width / 4)));
+        for (let index = 0; index <= steps; index++) {
+          const progress = index / steps;
+          const eased = typeof event.start === 'number' && typeof event.end === 'number' ? eventEasing(event, progress) : 0;
+          const px = left + width * progress;
+          const py = top + height - 3 - clamp(eased, -0.1, 1.1) * (height - 6);
+          if (index === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.strokeStyle = rgba(color, selected ? 0.95 : 0.65);
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      diamond(ctx, x1, y + ROW_HEIGHT / 2, selected ? 4.5 : 3.6, selected ? tokens.accent : tokens.keyframe);
+      diamond(ctx, x2, y + ROW_HEIGHT / 2, selected ? 4.5 : 3.6, selected ? tokens.accent : tokens.keyframe);
+      if (selected && width > 70) {
+        ctx.font = '10px "Cascadia Mono", Consolas, monospace';
+        ctx.fillStyle = 'rgba(255,255,255,.92)';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`${formatValue(event.start)} → ${formatValue(event.end)}`, left + 8, top + height / 2);
+      }
+      ctx.restore();
+    }
+    if (!row.events.length) {
+      ctx.save();
+      ctx.font = '10px Inter, "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillStyle = rgba(tokens.dim, 0.55);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('双击空白处添加关键帧', 10, y + ROW_HEIGHT / 2);
+      ctx.restore();
+    }
+  }
+
+  drawWorkAreaInTracks(ctx, tokens) {
+    const app = this.app;
+    const startX = this.px(app.workArea.start);
+    const endX = this.px(app.workArea.end);
+    if (endX < 0 || startX > this.width) return;
+    const left = Math.max(0, startX);
+    const right = Math.min(this.width, endX);
+    ctx.save();
+    ctx.fillStyle = rgba(tokens.accent, 0.025);
+    ctx.fillRect(left, 0, right - left, this.height);
+    ctx.strokeStyle = rgba(tokens.accent, 0.2);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(left + 0.5, 0);
+    ctx.lineTo(left + 0.5, this.height);
+    ctx.moveTo(right - 0.5, 0);
+    ctx.lineTo(right - 0.5, this.height);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  drawPlayheadTracks(ctx, tokens) {
+    const x = this.px(this.app.currentTime);
+    if (x < -1 || x > this.width + 1) return;
+    ctx.save();
+    ctx.strokeStyle = tokens.playhead;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x + 0.5, 0);
+    ctx.lineTo(x + 0.5, this.height);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  drawRuler(tokens) {
+    const app = this.app;
+    const ctx = this.rulerCtx;
+    const width = this.width;
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.clearRect(0, 0, width, RULER_HEIGHT);
+    ctx.fillStyle = tokens.surface;
+    ctx.fillRect(0, 0, width, RULER_HEIGHT);
+    ctx.strokeStyle = rgba(tokens.border, 0.8);
+    ctx.beginPath();
+    ctx.moveTo(0, RULER_HEIGHT - 0.5);
+    ctx.lineTo(width, RULER_HEIGHT - 0.5);
+    ctx.stroke();
+
+    // Work area strip.
+    const startX = this.px(app.workArea.start);
+    const endX = this.px(app.workArea.end);
+    const barLeft = Math.max(-1, startX);
+    const barRight = Math.min(width + 1, endX);
+    if (barRight > barLeft) {
+      ctx.fillStyle = rgba(tokens.workArea, 0.9);
+      ctx.fillRect(barLeft, 0, barRight - barLeft, 5);
+      ctx.fillStyle = rgba(tokens.accent, 0.85);
+      for (const x of [startX, endX]) if (x >= 0 && x <= width) ctx.fillRect(x - 1.5, 0, 3, 7);
+    }
+
+    // Ticks and labels.
+    const view = app.view;
+    const start = view.timelineScroll;
+    const end = start + this.visibleSeconds;
+    const timeStep = view.timelinePxPerSecond >= 90 ? 1 : view.timelinePxPerSecond >= 40 ? 2 : view.timelinePxPerSecond >= 18 ? 4 : 8;
+    const firstSecond = Math.ceil(start / timeStep) * timeStep;
+    ctx.font = '10px "Cascadia Mono", Consolas, monospace';
+    ctx.textBaseline = 'top';
+    for (let time = firstSecond; time <= end; time += timeStep) {
+      const x = (time - start) * view.timelinePxPerSecond;
+      if (x < -1 || x > width + 1) continue;
+      ctx.strokeStyle = rgba(tokens.text, 0.35);
+      ctx.beginPath();
+      ctx.moveTo(x + 0.5, RULER_HEIGHT - 9);
+      ctx.lineTo(x + 0.5, RULER_HEIGHT - 1);
+      ctx.stroke();
+      ctx.fillStyle = tokens.dim;
+      ctx.textAlign = 'left';
+      ctx.fillText(formatShortTime(time), x + 4, 9);
+    }
+    // Bar/beat ticks.
+    const tempo = app.tempo;
+    const avgBpm = tempo.bpmAtSeconds((start + end) / 2);
+    const beatPixels = (60 / avgBpm) * view.timelinePxPerSecond;
+    const beatStep = beatPixels >= 22 ? 1 : beatPixels >= 11 ? 2 : beatPixels >= 5.5 ? 4 : 8;
+    let beat = Math.ceil(tempo.beat(start) / beatStep) * beatStep;
+    const lastBeat = tempo.beat(end) + 1;
+    while (beat <= lastBeat) {
+      const time = tempo.seconds(beat);
+      const x = (time - start) * view.timelinePxPerSecond;
+      if (x >= -1 && x <= width + 1) {
+        ctx.strokeStyle = rgba(tokens.text, 0.35);
+        ctx.beginPath();
+        ctx.moveTo(x + 0.5, RULER_HEIGHT - 7);
+        ctx.lineTo(x + 0.5, RULER_HEIGHT - 1);
+        ctx.stroke();
+      }
+      beat += beatStep;
+    }
+    // Playhead flag.
+    const playX = this.px(app.currentTime);
+    if (playX >= -10 && playX <= width + 10) {
+      ctx.fillStyle = tokens.playhead;
+      ctx.beginPath();
+      ctx.moveTo(playX - 6, 8);
+      ctx.lineTo(playX + 6, 8);
+      ctx.lineTo(playX, 17);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = tokens.playhead;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(playX + 0.5, 16);
+      ctx.lineTo(playX + 0.5, RULER_HEIGHT);
+      ctx.stroke();
+    }
+  }
+
+  updateScrollbar() {
+    const visible = this.visibleSeconds;
+    const total = this.totalSeconds;
+    const ratio = Math.min(1, visible / total);
+    const trackWidth = this.scrollbarWidth || this.scrollbar.clientWidth || 1;
+    const thumbWidth = Math.max(24, trackWidth * ratio);
+    const travel = Math.max(1, trackWidth - thumbWidth);
+    const maxScroll = Math.max(0, total - visible);
+    const progress = maxScroll > 0 ? this.app.view.timelineScroll / maxScroll : 0;
+    this.thumb.style.width = `${thumbWidth}px`;
+    this.thumb.style.transform = `translateX(${clamp(progress, 0, 1) * travel}px)`;
+  }
+}
+
+function eventEasing(event, progress) {
+  if (event.bezier) {
+    return bezierValue(progress, event.bezierPoints);
+  }
+  const type = Number(event.easingType ?? 1);
+  const curve = STANDARD_EASINGS[type - 2] ?? (value => value);
+  return curve(clamp(progress, 0, 1));
+}
+
+// Small local easing evaluation for the mini curve strokes. It intentionally
+// mirrors the runtime's most-used curves; the full function lives in
+// core/easing.js.
+function bezierValue(progress, points) {
+  if (!Array.isArray(points) || points.length !== 4) return progress;
+  const [x1, y1, x2, y2] = points;
+  const p = clamp(progress, 0, 1);
+  let low = 0;
+  let high = 1;
+  const xAt = t => 3 * (1 - t) ** 2 * t * x1 + 3 * (1 - t) * t ** 2 * x2 + t ** 3;
+  const yAt = t => 3 * (1 - t) ** 2 * t * y1 + 3 * (1 - t) * t ** 2 * y2 + t ** 3;
+  for (let i = 0; i < 24; i++) {
+    const mid = (low + high) / 2;
+    if (xAt(mid) < p) low = mid;
+    else high = mid;
+  }
+  return yAt((low + high) / 2);
+}
+
+const STANDARD_EASINGS = [
+  t => Math.sin(t * Math.PI / 2),
+  t => 1 - Math.cos(t * Math.PI / 2),
+  t => 1 - (1 - t) ** 2,
+  t => t ** 2,
+  t => (1 - Math.cos(Math.PI * t)) / 2,
+  t => (t < 0.5 ? 2 * t * t : 1 - ((-2 * t + 2) ** 2) / 2),
+  t => 1 - (1 - t) ** 3,
+  t => t ** 3,
+  t => 1 - (1 - t) ** 4,
+  t => t ** 4,
+  t => (t < 0.5 ? 4 * t ** 3 : 1 - ((-2 * t + 2) ** 3) / 2),
+  t => (t < 0.5 ? 8 * t ** 4 : 1 - ((-2 * t + 2) ** 4) / 2),
+  t => 1 - (1 - t) ** 5,
+  t => t ** 5,
+  t => (t === 1 ? 1 : 1 - 2 ** (-10 * t)),
+  t => (t === 0 ? 0 : 2 ** (10 * t - 10)),
+  t => Math.sqrt(1 - (t - 1) ** 2),
+  t => 1 - Math.sqrt(Math.abs(1 - t ** 2)),
+  t => 1 + 2.70158 * (t - 1) ** 3 + 1.70158 * (t - 1) ** 2,
+  t => 2.70158 * t ** 3 - 1.70158 * t ** 2,
+  t => (t < 0.5 ? (1 - Math.sqrt(1 - (2 * t) ** 2)) / 2 : (Math.sqrt(1 - (-2 * t + 2) ** 2) + 1) / 2),
+  t => (t < 0.5
+    ? ((2 * t) ** 2 * (3.5949095 * 2 * t - 2.5949095)) / 2
+    : (((2 * t - 2) ** 2 * (3.5949095 * (2 * t - 2) + 2.5949095)) + 2) / 2),
+  t => (t === 0 || t === 1 ? t : 2 ** (-10 * t) * Math.sin((t * 10 - 0.75) * (2 * Math.PI / 3)) + 1),
+  t => (t === 0 || t === 1 ? t : -(2 ** (10 * t - 10)) * Math.sin((t * 10 - 10.75) * (2 * Math.PI / 3))),
+  t => {
+    if (t < 1 / 2.75) return 7.5625 * t * t;
+    if (t < 2 / 2.75) return 7.5625 * (t - 1.5 / 2.75) ** 2 + 0.75;
+    if (t < 2.5 / 2.75) return 7.5625 * (t - 2.25 / 2.75) ** 2 + 0.9375;
+    return 7.5625 * (t - 2.625 / 2.75) ** 2 + 0.984375;
+  },
+  t => 1 - (t < 1 / 2.75 ? 7.5625 * (1 - t) * (1 - t) : t < 2 / 2.75 ? 7.5625 * (1 - t - 1.5 / 2.75) ** 2 + 0.75 : t < 2.5 / 2.75 ? 7.5625 * (1 - t - 2.25 / 2.75) ** 2 + 0.9375 : 7.5625 * (1 - t - 2.625 / 2.75) ** 2 + 0.984375),
+  t => (t < 0.5 ? (1 - bounceOut(1 - 2 * t)) / 2 : (1 + bounceOut(2 * t - 1)) / 2),
+  t => (t === 0 || t === 1 ? t : t < 0.5
+    ? -(2 ** (20 * t - 10) * Math.sin((20 * t - 11.125) * (2 * Math.PI / 4.5))) / 2
+    : (2 ** (-20 * t + 10) * Math.sin((20 * t - 11.125) * (2 * Math.PI / 4.5))) / 2 + 1),
+];
+
+function bounceOut(t) {
+  if (t < 1 / 2.75) return 7.5625 * t * t;
+  if (t < 2 / 2.75) return 7.5625 * (t - 1.5 / 2.75) ** 2 + 0.75;
+  if (t < 2.5 / 2.75) return 7.5625 * (t - 2.25 / 2.75) ** 2 + 0.9375;
+  return 7.5625 * (t - 2.625 / 2.75) ** 2 + 0.984375;
+}
+
+void NOTE_LABELS;
+void EVENT_LABELS;
+void formatBeatShort;

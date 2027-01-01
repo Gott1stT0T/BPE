@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="bae">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#11141d">
+  <meta name="description" content="BPE — Better Phigros Editor，一套 BAE 风格的 Phigros 谱面与判定线动画工作台。">
+  <title>BPE — Better Phigros Editor</title>
+  <link rel="icon" href="./assets/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./src/styles.css">
+</head>
+<body>
+  <div id="app" class="app is-booting">
+    <header class="titlebar" aria-label="窗口标题栏">
+      <div class="brand" aria-label="Better Phigros Editor">
+        <img class="brand-logomark" src="./assets/logo.svg" alt="" width="24" height="24">
+        <span class="brand-name">BPE</span>
+        <span class="brand-sub">Better Phigros Editor</span>
+      </div>
+      <nav id="menuBar" class="menubar" aria-label="应用菜单"></nav>
+      <div class="doc-title" aria-live="polite">
+        <span class="doc-dot" aria-hidden="true"></span>
+        <span id="docTitle" class="doc-title-text">未命名谱面</span>
+        <span id="saveBadge" class="save-badge">已保存</span>
+      </div>
+      <div class="titlebar-actions">
+        <button type="button" class="title-icon" id="btnLibrary" data-icon="library" data-icon-size="16" title="项目库 (Ctrl+O)"></button>
+        <button type="button" class="title-icon" id="btnPrefs" data-icon="settings" data-icon-size="16" title="首选项 (Ctrl+,)"></button>
+        <span class="build-tag">v0.1.0</span>
+      </div>
+    </header>
+
+    <div id="toolbar" class="toolbar" role="toolbar" aria-label="编辑工具栏"></div>
+
+    <main id="workspace" class="workspace" aria-label="编辑工作区">
+      <section id="projectPanel" class="panel project-panel" aria-label="项目面板">
+        <div class="panel-tabs">
+          <button type="button" class="panel-tab is-active" data-project-tab="project">项目</button>
+          <button type="button" class="panel-tab" data-project-tab="library">谱面库</button>
+          <span class="panel-tab-spacer"></span>
+          <button type="button" class="panel-icon-btn" id="btnNewProject" data-icon="plus" data-icon-size="14" title="新建谱面 (Ctrl+Alt+N)"></button>
+        </div>
+        <div id="projectBody" class="project-body"></div>
+      </section>
+
+      <section id="viewerPanel" class="panel viewer-panel" aria-label="合成查看器">
+        <div class="panel-header viewer-header">
+          <div class="panel-tabs">
+            <button type="button" class="panel-tab is-active">合成</button>
+            <span class="tab-spacer"></span>
+            <span id="viewerTabName" class="tab-file-name">未命名谱面</span>
+          </div>
+          <div class="panel-header-actions">
+            <div class="segmented" role="group" aria-label="模式">
+              <button type="button" class="seg-btn is-active" id="modeEditBtn" data-mode="edit">编辑</button>
+              <button type="button" class="seg-btn" id="modePreviewBtn" data-mode="preview">试玩</button>
+            </div>
+          </div>
+        </div>
+        <div class="viewer-transport" aria-label="播放控制">
+          <div class="transport-group">
+            <button type="button" class="transport-icon" id="btnHome" data-icon="skipback" data-icon-size="16" title="回到开头 (Home)"></button>
+            <button type="button" class="transport-icon" id="btnPrevFrame" data-icon="stepback" data-icon-size="15" title="上一帧 (PageUp)"></button>
+            <button type="button" class="play-button" id="btnPlay" data-icon="play" data-icon-size="18" title="播放 / 暂停 (空格)"></button>
+            <button type="button" class="transport-icon" id="btnNextFrame" data-icon="stepforward" data-icon-size="15" title="下一帧 (PageDown)"></button>
+            <button type="button" class="transport-icon" id="btnEnd" data-icon="skipforward" data-icon-size="16" title="跳到结尾 (End)"></button>
+            <button type="button" class="transport-toggle" id="btnLoop" data-icon="loop" data-icon-size="15" title="循环工作区"></button>
+          </div>
+          <div class="transport-time" aria-live="off">
+            <span id="timecode" class="timecode">0:00:00.000</span>
+            <span class="transport-beat"><span id="beatLabel">拍 0.00</span><span class="dot-sep">·</span><span id="bpmLabel">120 BPM</span></span>
+          </div>
+          <div class="transport-group transport-right">
+            <label class="rate-control" title="播放倍速">
+              <span>倍速</span>
+              <select id="rateSelect" class="mini-select">
+                <option value="0.25">0.25×</option>
+                <option value="0.5">0.5×</option>
+                <option value="1" selected>1×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+              </select>
+            </label>
+            <span class="transport-sep"></span>
+            <button type="button" class="transport-icon" id="btnZoomOut" data-icon="minus" data-icon-size="15" title="缩小视口"></button>
+            <button type="button" class="zoom-label" id="btnZoomFit" title="适合窗口 (Shift+/)">100%</button>
+            <button type="button" class="transport-icon" id="btnZoomIn" data-icon="plus" data-icon-size="15" title="放大视口"></button>
+          </div>
+        </div>
+        <div class="viewer-stage-wrap" id="viewerWrap">
+          <canvas id="viewerCanvas" tabindex="0" aria-label="谱面预览画布"></canvas>
+          <div class="stage-corner-tl"><span class="live-dot"></span><span id="stageModeLabel">编辑视口</span></div>
+        </div>
+        <div class="viewer-footer">
+          <div class="viewer-foot-group">
+            <span class="foot-label" id="aspectLabel">3:2 舞台</span>
+            <span class="foot-sep"></span>
+            <button type="button" class="foot-toggle is-on" data-view-toggle="background">背景</button>
+            <button type="button" class="foot-toggle" data-view-toggle="grid">网格</button>
+            <button type="button" class="foot-toggle is-on" data-view-toggle="lineNumbers">线号</button>
+            <button type="button" class="foot-toggle" data-view-toggle="gameUI">游戏 UI</button>
+          </div>
+          <div class="viewer-foot-hint" id="viewerHint"></div>
+          <div class="viewer-foot-right">
+            <span class="live-value-label" id="viewerSelection">未选择</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="timelinePanel" class="panel timeline-panel" aria-label="时间轴">
+        <div class="panel-header timeline-header">
+          <div class="panel-tabs">
+            <button type="button" class="panel-tab is-active">时间轴</button>
+            <span class="tab-spacer"></span>
+            <span id="timelineTabName" class="tab-file-name">未命名谱面</span>
+          </div>
+          <div class="panel-header-actions">
+            <button type="button" class="tool-btn" id="btnAddKeyframe" title="在播放头新建关键帧 (I)"><span data-icon="diamond" data-icon-size="15"></span><span>关键帧</span></button>
+            <button type="button" class="tool-btn" id="btnGraphToggle" title="图表编辑器 (Shift+F3)"><span data-icon="graph" data-icon-size="15"></span><span>图表</span></button>
+            <label class="header-select" title="吸附到节拍">
+              <span>吸附</span>
+              <select id="snapSelect" class="mini-select">
+                <option value="off">关闭</option>
+                <option value="1">整拍</option>
+                <option value="1/2">1/2 拍</option>
+                <option value="1/4" selected>1/4 拍</option>
+                <option value="1/8">1/8 拍</option>
+              </select>
+            </label>
+            <span class="transport-sep"></span>
+            <button type="button" class="transport-icon" id="btnTimelineZoomOut" data-icon="minus" data-icon-size="15" title="缩小时间轴"></button>
+            <button type="button" class="zoom-label" id="btnTimelineFit" title="适应整个谱面">适应</button>
+            <button type="button" class="transport-icon" id="btnTimelineZoomIn" data-icon="plus" data-icon-size="15" title="放大时间轴"></button>
+            <button type="button" class="transport-icon" id="btnCollapseAll" data-icon="chevronDown" data-icon-size="15" title="折叠所有层"></button>
+          </div>
+        </div>
+        <div class="timeline-main">
+          <div class="track-list">
+            <div class="track-list-head"><span>名称</span><span>类型</span></div>
+            <div class="track-list-scroll" id="trackListScroll"><div id="trackList"></div></div>
+            <div class="track-list-foot"></div>
+          </div>
+          <div class="track-area">
+            <canvas id="rulerCanvas" class="ruler-canvas" tabindex="0" aria-label="时间标尺"></canvas>
+            <div class="track-canvas-scroll" id="trackScroll"><canvas id="trackCanvas" tabindex="0" aria-label="事件与音符轨道"></canvas></div>
+            <div class="timeline-hscroll" id="timelineHScroll"><div class="timeline-hscroll-thumb" id="timelineHThumb"></div></div>
+          </div>
+        </div>
+        <div class="graph-editor" id="graphEditor" hidden>
+          <div class="graph-toolbar">
+            <span class="graph-title"><span data-icon="graph" data-icon-size="14"></span>图表编辑器</span>
+            <span class="graph-legend" id="graphInfo">选择一个关键帧后拖动曲线</span>
+            <span class="graph-toolbar-spacer"></span>
+            <button type="button" class="mini-btn" data-graph-action="linear">线性</button>
+            <button type="button" class="mini-btn" data-graph-action="ease">缓动</button>
+            <button type="button" class="mini-btn" data-graph-action="bezier">转为 Bézier</button>
+          </div>
+          <canvas id="graphCanvas" tabindex="0" aria-label="动画曲线图表"></canvas>
+        </div>
+      </section>
+
+      <section id="inspectorPanel" class="panel inspector-panel" aria-label="属性面板">
+        <div class="panel-tabs inspector-tabs">
+          <button type="button" class="panel-tab is-active" data-inspector-tab="properties">属性</button>
+          <button type="button" class="panel-tab" data-inspector-tab="effects">效果</button>
+          <button type="button" class="panel-tab" data-inspector-tab="diagnostics">检查</button>
+          <span class="tab-spacer"></span>
+          <span class="tab-badge" id="diagBadge" hidden>0</span>
+        </div>
+        <div id="inspectorBody" class="inspector-body"></div>
+      </section>
+
+      <div class="resizer resizer-left" id="resizeLeft" role="separator" aria-label="调整项目面板宽度"></div>
+      <div class="resizer resizer-right" id="resizeRight" role="separator" aria-label="调整属性面板宽度"></div>
+      <div class="resizer resizer-timeline" id="resizeTimeline" role="separator" aria-label="调整时间轴高度"></div>
+    </main>
+
+    <footer class="statusbar">
+      <div class="status-left">
+        <span id="saveState" class="status-save"><span class="status-dot"></span><span>已保存</span></span>
+        <span class="status-sep"></span>
+        <span id="statusSelection" class="status-item">未选择对象</span>
+      </div>
+      <div class="status-center" id="statusHint">空格播放 · Q/W/E/R 放置 Tap/Drag/Flick/Hold · Shift+F3 图表编辑器</div>
+      <div class="status-right">
+        <span id="statusAudio" class="status-item"><span class="status-dot is-quiet"></span><span>无音频</span></span>
+        <span class="status-sep"></span>
+        <span id="statusFps" class="status-item mono">60 fps</span>
+        <span class="status-sep"></span>
+        <span class="status-item">BPE 0.1.0</span>
+      </div>
+    </footer>
+
+    <div id="toastRoot" class="toast-root" aria-live="polite"></div>
+    <div id="modalRoot" class="modal-root"></div>
+    <div id="easingRoot" class="easing-root"></div>
+
+    <div id="loadingOverlay" class="loading-overlay">
+      <div class="loading-card">
+        <img src="./assets/logo.svg" alt="" width="58" height="58">
+        <div class="loading-title">正在启动 BPE</div>
+        <div class="loading-sub" id="loadingSub">读取项目库…</div>
+        <div class="loading-bar"><span></span></div>
+      </div>
+    </div>
+
+    <input type="file" id="fileImport" accept=".json,.pez,.zip,application/json,application/zip" hidden>
+    <input type="file" id="fileAudio" accept="audio/*" hidden>
+    <input type="file" id="fileBackground" accept="image/*" hidden>
+  </div>
+  <noscript>
+    <div class="noscript">BPE 需要启用 JavaScript 才能运行。</div>
+  </noscript>
+  <script type="module" src="./src/app/main.js"></script>
+</body>
+</html>

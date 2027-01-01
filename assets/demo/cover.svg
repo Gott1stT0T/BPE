@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#080d1c"/>
+      <stop offset="0.48" stop-color="#111b3c"/>
+      <stop offset="1" stop-color="#2a1636"/>
+    </linearGradient>
+    <radialGradient id="haloA" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#45e6d0" stop-opacity=".55"/>
+      <stop offset="0.45" stop-color="#238de0" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#0a1023" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="haloB" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#ff8a3d" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#ff8a3d" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="haloP" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#a66bff" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#a66bff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="diamond" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f4f1ea"/>
+      <stop offset=".45" stop-color="#67e6de"/>
+      <stop offset="1" stop-color="#3b78ff"/>
+    </linearGradient>
+    <linearGradient id="trail" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#2fd2b8" stop-opacity="0"/>
+      <stop offset=".55" stop-color="#67e6de" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#f4f1ea" stop-opacity=".95"/>
+    </linearGradient>
+    <filter id="blurA" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="90"/>
+    </filter>
+    <filter id="blurB" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="26"/>
+    </filter>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+    <pattern id="grid" width="80" height="80" patternUnits="userSpaceOnUse">
+      <path d="M80 0H0V80" fill="none" stroke="#8acbff" stroke-opacity=".055" stroke-width="1"/>
+    </pattern>
+    <pattern id="stars" width="190" height="170" patternUnits="userSpaceOnUse">
+      <circle cx="22" cy="28" r="1.1" fill="#cfe9ff" opacity=".55"/>
+      <circle cx="78" cy="65" r=".8" fill="#ffffff" opacity=".4"/>
+      <circle cx="132" cy="18" r="1.5" fill="#b8d8ff" opacity=".42"/>
+      <circle cx="160" cy="104" r=".9" fill="#ffffff" opacity=".5"/>
+      <circle cx="54" cy="140" r="1.2" fill="#ffe7c5" opacity=".38"/>
+      <circle cx="112" cy="128" r=".7" fill="#ffffff" opacity=".3"/>
+    </pattern>
+  </defs>
+
+  <rect width="1600" height="1000" fill="url(#bg)"/>
+  <rect width="1600" height="1000" fill="url(#stars)"/>
+  <rect width="1600" height="1000" fill="url(#grid)"/>
+
+  <ellipse cx="280" cy="250" rx="460" ry="390" fill="url(#haloP)" filter="url(#blurA)"/>
+  <ellipse cx="1280" cy="760" rx="470" ry="400" fill="url(#haloA)" filter="url(#blurA)"/>
+  <ellipse cx="1320" cy="160" rx="260" ry="220" fill="url(#haloB)" filter="url(#blurA)"/>
+
+  <!-- orbital traces -->
+  <g fill="none" stroke-linecap="round">
+    <ellipse cx="820" cy="500" rx="560" ry="250" stroke="#7ee6e4" stroke-opacity=".22" stroke-width="2" transform="rotate(-18 820 500)"/>
+    <ellipse cx="820" cy="500" rx="430" ry="190" stroke="#8f9cff" stroke-opacity=".3" stroke-width="1.5" transform="rotate(22 820 500)"/>
+    <ellipse cx="820" cy="500" rx="650" ry="290" stroke="#ffb77a" stroke-opacity=".12" stroke-width="1.5" stroke-dasharray="3 16" transform="rotate(-4 820 500)"/>
+    <path d="M120 760C380 610 540 760 820 630S1290 420 1530 560" stroke="url(#trail)" stroke-width="3" opacity=".75"/>
+    <path d="M90 400C360 300 520 480 800 380S1260 180 1520 330" stroke="#8fb2ff" stroke-opacity=".25" stroke-width="2"/>
+  </g>
+
+  <!-- little planets -->
+  <g filter="url(#soft)">
+    <circle cx="460" cy="330" r="15" fill="#ff8a3d"/>
+    <circle cx="1230" cy="350" r="9" fill="#75f3e4"/>
+    <circle cx="640" cy="735" r="8" fill="#d9e4ff"/>
+    <circle cx="1140" cy="660" r="18" fill="#5d79ff" opacity=".8"/>
+  </g>
+  <circle cx="460" cy="330" r="5" fill="#fff0d8"/>
+  <circle cx="1230" cy="350" r="3" fill="#ffffff"/>
+  <circle cx="1140" cy="660" r="6" fill="#c6d2ff"/>
+
+  <!-- central mark: a stylised judgement diamond with satellites -->
+  <g transform="translate(820 490)">
+    <g filter="url(#blurB)" opacity=".82">
+      <path d="M0-218 190 0 0 218-190 0Z" fill="#2fd2b8" opacity=".42"/>
+    </g>
+    <g fill="none" stroke="#d7fff9" stroke-opacity=".8" stroke-width="2">
+      <path d="M0-250 165-95 0 60-165-95Z"/>
+      <path d="M0-148 97-53 0 44-97-53Z" stroke-opacity=".4"/>
+    </g>
+    <path d="M0-250 165-95 0 60-165-95Z" fill="url(#diamond)" opacity=".92"/>
+    <path d="M0-190 114-75 0 38-114-75Z" fill="#0c1832" opacity=".76"/>
+    <path d="M0-135 82-54 0 26-82-54Z" fill="#2fd2b8" opacity=".9"/>
+    <path d="M0-88 47-41 0 6-47-41Z" fill="#f4f1ea" opacity=".95"/>
+    <circle cx="0" cy="-41" r="9" fill="#ff8a3d"/>
+    <circle cx="0" cy="-250" r="5" fill="#ffe6cc"/>
+    <circle cx="165" cy="-95" r="4" fill="#f4f1ea"/>
+    <circle cx="-165" cy="-95" r="4" fill="#f4f1ea"/>
+    <circle cx="0" cy="60" r="4" fill="#f4f1ea"/>
+  </g>
+
+  <!-- horizon haze -->
+  <rect y="760" width="1600" height="240" fill="#050914" opacity=".4"/>
+  <path d="M0 840C300 790 510 850 800 820S1280 790 1600 850V1000H0Z" fill="#0a1023" opacity=".82"/>
+
+  <!-- title block -->
+  <g font-family="'Segoe UI', 'Microsoft YaHei', sans-serif">
+    <text x="92" y="866" fill="#8d9dc5" font-size="18" letter-spacing="7">BPE ORIGINAL DEMO · 120 BPM</text>
+    <text x="88" y="932" fill="#f4f1ea" font-size="64" font-weight="300" letter-spacing="3">STARLIGHT CIRCUIT</text>
+    <text x="1512" y="905" text-anchor="end" fill="#2fd2b8" font-size="20" letter-spacing="4">3 LINES / 64 BEATS</text>
+    <text x="1512" y="938" text-anchor="end" fill="#8d9dc5" font-size="16" letter-spacing="3">EDITED IN BPE</text>
+  </g>
+
+  <g opacity=".55" stroke="#f4f1ea" stroke-width="1">
+    <path d="M92 790H320"/>
+    <circle cx="92" cy="790" r="3" fill="#ff8a3d" stroke="none"/>
+    <circle cx="320" cy="790" r="3" fill="#f4f1ea" stroke="none"/>
+  </g>
+</svg>
