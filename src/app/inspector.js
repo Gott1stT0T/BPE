@@ -45,8 +45,8 @@ function field(label, control, hint = '') {
 function textField(label, name, value, attrs = '') {
   return field(label, `<input class="input" type="text" data-field="${esc(name)}" value="${esc(value)}" ${attrs}>`);
 }
-function numberField(label, name, value, attrs = '') {
-  return field(label, `<input class="input mono" type="number" data-field="${esc(name)}" value="${esc(value)}" ${attrs}>`);
+function numberField(label, name, value, attrs = '', digits) {
+  return field(label, `<input class="input mono" type="text" data-expression="${esc(value)}" title="支持算式和相对修改，例如 1350/4、+=50" data-field="${esc(name)}" value="${esc(digits === undefined ? value : fmt(value, digits))}" ${attrs}>`);
 }
 function colorField(label, name, value) {
   return field(label, `<input class="color-input" type="color" data-field="${esc(name)}" value="${esc(value)}">`);
@@ -327,13 +327,13 @@ export class Inspector {
       `)}
       ${section('位置与外观', `
         <div class="field-grid">
-          ${numberField('位置 X', 'note-x', fmt(note.positionX, 1), 'step="1" min="-2000" max="2000"')}
-          ${numberField('旋转', 'note-rotation', fmt(note.rotation ?? 0, 1), 'step="1"')}
-          ${numberField('速度', 'note-speed', fmt(note.speed ?? 1, 2), 'step="0.05"')}
-          ${numberField('大小', 'note-size', fmt(note.size ?? 1, 2), 'step="0.05" min="0.05"')}
-          ${numberField('Y 偏移', 'note-yoffset', fmt(note.yOffset ?? 0, 1), 'step="1"')}
-          ${numberField('不透明度', 'note-alpha', fmt(note.alpha ?? 255, 0), 'step="1" min="0" max="255"')}
-          ${numberField('可见时间', 'note-visible-time', fmt(note.visibleTime ?? 999999, 0), 'step="0.1"')}
+          ${numberField('位置 X', 'note-x', note.positionX, 'step="1" min="-2000" max="2000"', 1)}
+          ${numberField('旋转', 'note-rotation', note.rotation ?? 0, 'step="1"', 1)}
+          ${numberField('速度', 'note-speed', note.speed ?? 1, 'step="0.05"', 2)}
+          ${numberField('大小', 'note-size', note.size ?? 1, 'step="0.05" min="0.05"', 2)}
+          ${numberField('Y 偏移', 'note-yoffset', note.yOffset ?? 0, 'step="1"', 1)}
+          ${numberField('不透明度', 'note-alpha', note.alpha ?? 255, 'step="1" min="0" max="255"', 0)}
+          ${numberField('可见时间', 'note-visible-time', note.visibleTime ?? 999999, 'step="0.1"', 0)}
         </div>
         ${colorField('主题色', 'note-tint', rgbToHex(color))}
         <div class="hint-box compact"><p>快捷键：Q 放置 Tap，W 放置 Drag，E 放置 Flick，R 放置 Hold。在视口中直接拖动音符可同时调整 X 与时间；拖动时间轴音符标记可调整时间。</p></div>
@@ -381,17 +381,17 @@ export class Inspector {
     let valueFields = '';
     if (numeric) {
       valueFields = `<div class="field-grid">
-        ${numberField('开始值', 'event-start', fmt(event.start, 3), 'step="0.01"')}
-        ${numberField('结束值', 'event-end', fmt(event.end, 3), 'step="0.01"')}
+        ${numberField('开始值', 'event-start', event.start, 'step="0.01"', 3)}
+        ${numberField('结束值', 'event-end', event.end, 'step="0.01"', 3)}
       </div>`;
     } else {
       valueFields = `<div class="hint-box compact"><p>这个事件使用${Array.isArray(event.start) ? '数组' : '字符串'}数值，可在时间轴上调整时间与缓动；数值暂不在面板内编辑。</p></div>`;
     }
     const bezierFields = event.bezier ? `<div class="field-grid bezier-grid">
-      ${numberField('X1', 'event-bx1', fmt(event.bezierPoints?.[0] ?? 0, 3), 'step="0.01"')}
-      ${numberField('Y1', 'event-by1', fmt(event.bezierPoints?.[1] ?? 0, 3), 'step="0.01"')}
-      ${numberField('X2', 'event-bx2', fmt(event.bezierPoints?.[2] ?? 1, 3), 'step="0.01"')}
-      ${numberField('Y2', 'event-by2', fmt(event.bezierPoints?.[3] ?? 1, 3), 'step="0.01"')}
+      ${numberField('X1', 'event-bx1', event.bezierPoints?.[0] ?? 0, 'step="0.01"', 3)}
+      ${numberField('Y1', 'event-by1', event.bezierPoints?.[1] ?? 0, 'step="0.01"', 3)}
+      ${numberField('X2', 'event-bx2', event.bezierPoints?.[2] ?? 1, 'step="0.01"', 3)}
+      ${numberField('Y2', 'event-by2', event.bezierPoints?.[3] ?? 1, 'step="0.01"', 3)}
     </div>` : '';
     const body = `
       <div class="event-summary" style="--event-color:${color}">
@@ -416,8 +416,8 @@ export class Inspector {
           </button>
         </div>
         <div class="field-grid">
-          ${numberField('左边界', 'event-easing-left', fmt(event.easingLeft ?? 0, 3), 'step="0.01"')}
-          ${numberField('右边界', 'event-easing-right', fmt(event.easingRight ?? 1, 3), 'step="0.01"')}
+          ${numberField('左边界', 'event-easing-left', event.easingLeft ?? 0, 'step="0.01"', 3)}
+          ${numberField('右边界', 'event-easing-right', event.easingRight ?? 1, 'step="0.01"', 3)}
         </div>
         <div class="check-row">
           <label class="check-field"><input type="checkbox" data-field="event-bezier" ${event.bezier ? 'checked' : ''}><span>自定义 Bézier</span></label>
@@ -430,6 +430,8 @@ export class Inspector {
       `, { open: true, meta: easingName })}
       ${section('操作', `
         <div class="button-row">
+          ${button('时间缩放…', 'event-scale')}
+          ${button('时间反转', 'event-reverse')}
           ${button('切分于播放头', 'event-split')}
           ${button('复制', 'event-duplicate')}
           ${button('删除', 'event-delete', '', 'btn btn-danger')}
@@ -451,6 +453,8 @@ export class Inspector {
       <p class="muted-note">已选择 ${refs.length} 个关键帧。${esc(typeText)}。</p>
       <div class="mini-list">${list}${refs.length > 8 ? `<div class="mini-more">还有 ${refs.length - 8} 个…</div>` : ''}</div>
       <div class="button-row">
+        ${button('时间缩放…', 'event-scale')}
+        ${button('时间反转', 'event-reverse')}
         ${button('全部线性', 'events-linear')}
         ${button('全部缓动', 'events-easy-ease')}
         ${button('全部 Bézier', 'events-bezier')}

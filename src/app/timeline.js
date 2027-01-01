@@ -1,3 +1,4 @@
+import { timeBounds } from '../core/keyframe-time.js';
 // Horizontal timeline: ruler, work area, audio waveform, layer rows,
 // keyframes/events and note markers. It handles selection, dragging and
 // snap-to-beat gestures, mirroring the timeline conventions of the reference
@@ -103,6 +104,7 @@ export class TimelineView {
     this.rows = [];
     this.drag = null;
     this.hoverEventId = null;
+    this.manualScrollUntil = 0;
     this.lastDraw = 0;
     this._bind();
   }
@@ -117,8 +119,7 @@ export class TimelineView {
     this.canvas.addEventListener('pointercancel', event => this._pointerUp(event, true));
     this.ruler.addEventListener('pointercancel', event => this._pointerUp(event, true));
     this.canvas.addEventListener('dblclick', event => this._doubleClick(event));
-    this.canvas.addEventListener('wheel', event => this._wheel(event), { passive: false });
-    this.ruler.addEventListener('wheel', event => this._wheel(event, true), { passive: false });
+    this.app.els.timelinePanel.addEventListener('wheel', event => this._wheel(event), { passive: false });
     this.canvas.addEventListener('pointermove', event => this._hoverMove(event));
     this.scrollbar.addEventListener('pointerdown', event => this._scrollDown(event));
     this.scrollbar.addEventListener('pointermove', event => this._scrollMove(event));
@@ -135,21 +136,14 @@ export class TimelineView {
   }
 
   /** Keep the displayed playhead inside the viewport while playing. */
-  ensureTimeVisible(time, { follow = false } = {}) {
-    const view = this.app.view;
+  followPlayback(time) {
+    // Use playback time directly so scrolling stays in sync at any playback rate.
     const visible = this.visibleSeconds;
-    const left = view.timelineScroll;
-    const right = left + visible;
-    const padding = Math.min(0.8, visible * 0.08);
-    if (time < left + padding) {
-      view.timelineScroll = Math.max(0, time - visible * 0.16);
-      return true;
+    const view = this.app.view;
+    if (this.drag || performance.now() < this.manualScrollUntil) return;
+    if (time < view.timelineScroll || time > view.timelineScroll + visible * 0.4) {
+      view.timelineScroll = Math.max(0, time - visible * 0.4);
     }
-    if (time > right - padding) {
-      view.timelineScroll = Math.max(0, time - visible * (follow ? 0.3 : 0.78));
-      return true;
-    }
-    return false;
   }
 
   clampScroll() {
@@ -248,7 +242,8 @@ export class TimelineView {
         return;
       }
       this.app.selectNote(hit.note._id, { toggle: event.shiftKey, lineId: row.lineId });
-      if (row.line._locked) return;
+      if (row.line._locked || !this.app.selection.noteIds.has(hit.note._id)) return;
+      if (this.app.playing) this.app.pause();
       const before = this.app.beginChartDrag();
       this.drag = {
         type: hit.part === 'end' ? 'note-end' : 'note-move', pointerId: event.pointerId,
@@ -271,6 +266,19 @@ export class TimelineView {
       return;
     }
     if (row.kind === 'property') {
+      if (event.altKey && this.app.selection.kind === 'events') {
+        const refs = this.app.selectedEvents();
+        if (refs.length) {
+          try {
+            const { first, last } = timeBounds(refs, this.app.tempo);
+            if (Math.abs(point.x - this.px(last)) <= 6 && row.events.some(entry =>
+              this.app.selection.eventIds.has(entry.event._id) && Math.abs(entry.endSeconds - last) < 1e-7)) {
+              this.drag = { type: 'scale', first, last, startX: event.clientX, pointerId: event.pointerId };
+              return;
+            }
+          } catch (error) { this.app.toast(error.message, 'warn'); return; }
+        }
+      }
       const hit = this.hitEvent(row, point.x);
       if (!hit) {
         this.app.focusTrack(row.lineId, row.type, row.layerIndex);
@@ -310,13 +318,19 @@ export class TimelineView {
     const target = this.canvas;
     const point = this._eventPoint(event, target);
     const time = this.timeAtX(point.x);
+    if (drag.type === 'scale') {
+      drag.end = this.app.snapTime(time);
+      drag.scale = (drag.end - drag.first) / (drag.last - drag.first);
+      this.app.invalidateTimeline();
+      return;
+    }
     if (drag.type === 'note-move' || drag.type === 'note-end') {
       const line = drag.line;
       const pointerBeat = this.app.lineBeatAtTime(line, time);
       const delta = pointerBeat - drag.pointerBeat;
       if (drag.type === 'note-end') {
         const end = this.app.snapLocalBeat(line, drag.originalEnd + delta);
-        if (end > drag.originalStart + 1e-4) drag.note.endTime = fromNumber(end);
+        drag.note.endTime = fromNumber(Math.max(drag.originalStart + 1 / 19200, end));
       } else {
         const start = this.app.snapLocalBeat(line, drag.originalStart + delta);
         const duration = drag.originalEnd - drag.originalStart;
@@ -374,10 +388,16 @@ export class TimelineView {
       this.app.invalidateTimeline();
       return;
     }
+    if (drag.type === 'scale') {
+      if (drag.moved && !cancelled) this.app.changeEventTime(drag.scale);
+      this.app.invalidateTimeline();
+      return;
+    }
     if (drag.moved && !cancelled) {
       this.app.sortLineTracks?.(drag.line);
       const label = drag.type === 'note-value'
         ? `调整音符${drag.field.label}`
+        : drag.type === 'note-end' ? '调整 Hold 时长'
         : drag.type.startsWith('note') ? '移动音符时间' : '调整关键帧';
       this.app.commitChartDrag(label, drag.before, drag.lineId);
     } else {
@@ -417,33 +437,31 @@ export class TimelineView {
       this.hoverEventId = next;
       this.app.invalidateTimeline();
     }
-    if (row?.kind === 'noteProperty') this.canvas.style.cursor = 'ew-resize';
+    if (row?.kind === 'notes') {
+      const hit = this.hitNote(row, point.x);
+      this.canvas.style.cursor = hit?.part === 'end' ? 'ew-resize' : hit ? 'grab' : '';
+    } else if (row?.kind === 'noteProperty') this.canvas.style.cursor = 'ew-resize';
     else if (this.hoverEventId) this.canvas.style.cursor = 'pointer';
     else this.canvas.style.cursor = '';
   }
 
-  _wheel(event, rulerOnly = false) {
-    const app = this.app;
+  _wheel(event) {
+    event.preventDefault();
+    const unit = event.deltaMode === 1 ? ROW_HEIGHT : event.deltaMode === 2 ? this.scrollContainer.clientHeight : 1;
+    const delta = (Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY) * unit;
+    if (!delta) return;
     if (event.ctrlKey || event.metaKey) {
-      event.preventDefault();
-      const target = event.currentTarget;
-      const point = this._eventPoint(event, target);
-      this.zoomAtPoint(point.x, event.deltaY);
-      return;
-    }
-    if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
-      event.preventDefault();
-      const delta = event.deltaX !== 0 ? event.deltaX : event.deltaY;
-      const view = app.view;
-      view.timelineScroll = clamp(view.timelineScroll + delta / view.timelinePxPerSecond, 0, Math.max(0, this.totalSeconds - this.visibleSeconds));
-      app.invalidateTimeline();
-      return;
-    }
-    if (rulerOnly) {
-      event.preventDefault();
-      const view = app.view;
-      view.timelineScroll = clamp(view.timelineScroll + event.deltaY / view.timelinePxPerSecond, 0, Math.max(0, this.totalSeconds - this.visibleSeconds));
-      app.invalidateTimeline();
+      const x = clamp(event.clientX - this.ruler.getBoundingClientRect().left, 0, this.width);
+      this.manualScrollUntil = performance.now() + 1200;
+      this.zoomAtPoint(x, delta);
+    } else if (event.altKey || event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+      this.manualScrollUntil = performance.now() + 1200;
+      this.app.view.timelineScroll += delta / this.app.view.timelinePxPerSecond;
+      this.clampScroll();
+      this.app.invalidateTimeline();
+      this.app.saveViewSoon();
+    } else {
+      this.scrollContainer.scrollTop += event.deltaY * unit;
     }
   }
 
@@ -512,12 +530,18 @@ export class TimelineView {
     for (const note of row.notes ?? []) {
       const startX = this.px(note.startSeconds);
       const endX = this.px(note.endSeconds);
-      const nearStart = Math.abs(x - startX) <= 5;
-      const nearEnd = note.type === 2 && Math.abs(x - endX) <= 5;
-      if (nearStart) {
-        if (!best || Math.abs(x - startX) < best.distance) best = { note: note.raw, part: 'start', distance: Math.abs(x - startX) };
-      } else if (nearEnd) {
-        if (!best || Math.abs(x - endX) < best.distance) best = { note: note.raw, part: 'end', distance: Math.abs(x - endX) };
+      const startDistance = Math.abs(x - startX);
+      const endDistance = note.raw.type === 2 ? Math.abs(x - endX) : Infinity;
+      const tail = endDistance <= startDistance;
+      const distance = Math.min(startDistance, endDistance);
+      // At a shared endpoint the selected note wins. Otherwise let the
+      // right half grab the new head and the left half grab the old tail.
+      const tied = distance === best?.distance;
+      const selected = this.app.selection.noteIds;
+      const prefer = tied && (selected.has(note.raw._id) !== selected.has(best.note._id)
+        ? selected.has(note.raw._id) : !tail && x > startX);
+      if (distance <= 6 && (!best || distance < best.distance || prefer)) {
+        best = { note: note.raw, part: tail ? 'end' : 'start', distance };
       }
     }
     if (best) return best;
@@ -573,17 +597,9 @@ export class TimelineView {
   }
 
   draw() {
-    const app = this.app;
     this.layout();
+    if (this.app.playing) this.followPlayback(this.app.currentTime);
     this.clampScroll();
-    this.rows = app.getTimelineRows();
-    // Recompute height after rows changed in layout().
-    const rowsHeight = Math.max(1, this.rows.length * ROW_HEIGHT);
-    if (this.canvas.height !== Math.round(rowsHeight * this.dpr)) {
-      this.canvas.height = Math.round(rowsHeight * this.dpr);
-      this.canvas.style.height = `${rowsHeight}px`;
-    }
-    this.height = rowsHeight;
     const ctx = this.ctx;
     const tokens = readTokens();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -597,6 +613,18 @@ export class TimelineView {
     this.drawRows(ctx, tokens);
     this.drawWorkAreaInTracks(ctx, tokens);
     this.drawPlayheadTracks(ctx, tokens);
+    if (this.drag?.type === 'scale' && this.drag.moved) {
+      const { first, end, scale } = this.drag;
+      const x = this.px(end);
+      ctx.save();
+      ctx.fillStyle = rgba(tokens.accent, .12);
+      ctx.fillRect(this.px(first), 0, x - this.px(first), this.height);
+      ctx.fillStyle = tokens.accent;
+      ctx.fillRect(x, 0, 2, this.height);
+      ctx.font = 'bold 12px monospace';
+      ctx.fillText(scale > 0 ? (scale * 100).toFixed(1) + '%' : '×', Math.max(4, Math.min(x + 5, this.width - 72)), this.app.els.trackScroll.scrollTop + 16);
+      ctx.restore();
+    }
     this.drawRuler(tokens);
     this.updateScrollbar();
   }
@@ -753,7 +781,8 @@ export class TimelineView {
         ctx.lineWidth = selected ? 1.4 : 1;
         ctx.stroke();
         diamond(ctx, startX, yCenter, 4, selected ? '#ffffff' : color);
-        diamond(ctx, endX, yCenter, 4, selected ? '#ffffff' : color);
+        ctx.fillStyle = selected ? '#ffffff' : color;
+        ctx.fillRect(endX - 2, yCenter - 6, 4, 12);
       } else {
         diamond(ctx, startX, yCenter, selected ? 5 : 4.2, selected ? '#ffffff' : color);
       }

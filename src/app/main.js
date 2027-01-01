@@ -3,6 +3,8 @@
 // implemented in viewer.js, timeline.js and graph.js; form rendering is owned
 // by inspector.js.
 
+import { calculate } from '../core/expressions.js';
+import { timeBounds, transformTime } from '../core/keyframe-time.js';
 import { Viewer } from './viewer.js';
 import { TimelineView } from './timeline.js';
 import { GraphEditor } from './graph.js';
@@ -84,7 +86,10 @@ const SHORTCUT_GROUPS = [
       ['循环工作区', '循环按钮'],
       ['试玩模式', 'F5'],
       ['适合窗口', 'Shift + /'],
-      ['时间轴缩放', '= / -'],
+      ['时间轴上下滚动', '滚轮'],
+      ['时间轴前后移动', 'Alt + 滚轮'],
+      ['时间轴缩放', 'Ctrl + 滚轮 或 = / -'],
+      ['调整 Hold 时长', '拖动尾部手柄'],
     ],
   },
   {
@@ -1218,6 +1223,8 @@ export class App {
           { label: '转为 Bézier', action: 'event-bezier', disabled: selectedEvents === 0 },
           { label: '打开缓动选择器', action: 'open-easing', disabled: selectedEvents !== 1 },
           separator,
+          { label: '时间缩放…', action: 'event-scale', disabled: !selectedEvents },
+          { label: '时间反转', action: 'event-reverse', disabled: !selectedEvents },
           { label: '在播放头切分事件', action: 'event-split', disabled: selectedEvents === 0 },
           { label: '复制所选关键帧', action: 'duplicate', shortcut: 'Ctrl+D', disabled: selectedEvents === 0 },
           { label: '删除所选关键帧', action: 'event-delete', disabled: selectedEvents === 0 },
@@ -1334,6 +1341,32 @@ export class App {
   /* ---------------------------------------------------------------------- */
 
   bindUI() {
+    for (const panel of [this.els.inspectorBody, this.els.trackList]) {
+      panel.addEventListener('change', event => {
+        const input = event.target;
+        if (!input.matches('[data-expression]')) return;
+        try {
+          input.value = String(calculate(input.value, input.dataset.expression || input.defaultValue));
+        } catch (error) {
+          event.stopImmediatePropagation();
+          input.value = input.defaultValue;
+          this.toast(error.message, 'warn', 2500);
+        }
+      }, true);
+      panel.addEventListener('keydown', event => {
+        const input = event.target;
+        if (!input.matches('[data-expression]') || event.isComposing) return;
+        if (event.key === 'Escape') input.value = input.defaultValue;
+        if (event.key === 'Enter' || event.key === 'Escape') {
+          event.preventDefault();
+          input.blur();
+        } else if (['ArrowUp', 'ArrowDown'].includes(event.key) && Number.isFinite(Number(input.value))) {
+          event.preventDefault();
+          const step = Number(input.getAttribute('step') || 1);
+          input.value = String(Number((Number(input.value) + (event.key === 'ArrowUp' ? step : -step)).toPrecision(14)));
+        }
+      });
+    }
     const els = this.els;
     els.btnLibrary.addEventListener('click', () => this.dispatchAction('open-library'));
     els.btnPrefs.addEventListener('click', () => this.dispatchAction('preferences'));
@@ -1412,12 +1445,6 @@ export class App {
     els.trackList.addEventListener('change', event => {
       const input = event.target.closest?.('[data-note-field]');
       if (input) this.onTimelineNoteFieldChange(input.dataset.noteId, input.dataset.noteField, input.value);
-    });
-    els.trackList.addEventListener('keydown', event => {
-      if (event.key === 'Enter' && event.target.matches?.('[data-note-field]')) {
-        event.preventDefault();
-        event.target.blur();
-      }
     });
     const syncFromList = () => { if (els.trackScroll.scrollTop !== els.trackListScroll.scrollTop) els.trackScroll.scrollTop = els.trackListScroll.scrollTop; };
     const syncFromCanvas = () => { if (els.trackListScroll.scrollTop !== els.trackScroll.scrollTop) els.trackListScroll.scrollTop = els.trackScroll.scrollTop; };
@@ -2332,7 +2359,7 @@ export class App {
         return `<div class="track-row is-note-prop" data-row-kind="noteProperty" data-line="${escapeHtml(row.lineId)}" data-note="${escapeHtml(note._id)}" data-field="${row.field.field}">
           <span class="row-key-dot is-empty"></span>
           <span class="row-name">${escapeHtml(row.field.label)}</span>
-          <input class="row-value-input mono" type="number" data-note-field="${row.field.field}" data-note-id="${escapeHtml(note._id)}" value="${Number.isFinite(value) ? Number(value.toFixed(row.field.digits)) : 0}" step="${row.field.step}" ${row.field.min !== undefined ? `min="${row.field.min}"` : ''} ${row.field.max !== undefined ? `max="${row.field.max}"` : ''} ${row.line._locked ? 'disabled' : ''} aria-label="${escapeHtml(row.field.label)}">
+          <input class="row-value-input mono" type="text" data-expression="${Number.isFinite(value) ? value : 0}" title="支持算式和相对修改，例如 1350/4、+=50" data-note-field="${row.field.field}" data-note-id="${escapeHtml(note._id)}" value="${Number.isFinite(value) ? Number(value.toFixed(row.field.digits)) : 0}" step="${row.field.step}" ${row.field.min !== undefined ? `min="${row.field.min}"` : ''} ${row.field.max !== undefined ? `max="${row.field.max}"` : ''} ${row.line._locked ? 'disabled' : ''} aria-label="${escapeHtml(row.field.label)}">
         </div>`;
       }
       const active = this.activeLineId === row.lineId && this.activeProperty === row.type;
@@ -3480,6 +3507,48 @@ export class App {
     this.selectEventIds(ids, line._id);
   }
 
+  changeEventTime(scale, reverse = false) {
+    const ids = new Set(this.selection.eventIds);
+    if (this.selection.kind !== 'events' || !ids.size) return;
+    return this.commit(reverse ? '时间反转' : '时间缩放', chart => {
+      transformTime(chart, ids, this.tempo, scale, reverse);
+    });
+  }
+
+  openTimeScale() {
+    const refs = this.selectedEvents();
+    if (!refs.length) return;
+    let bounds;
+    try { bounds = timeBounds(refs, this.tempo); }
+    catch (error) { this.toast(error.message, 'warn'); return; }
+    const duration = bounds.last - bounds.first;
+    this.openModal({
+      title: '时间缩放', subtitle: refs.length + ' 个关键帧', size: 'narrow',
+      body: '<label class="field">时长比例 (%) <input class="input mono" aria-label="时长比例 (%)" value="100"></label>' +
+        '<div class="hint-box mono" aria-live="polite"></div>' +
+        '<p class="muted-note">固定选区起点，按秒等比调整。50% 为两倍速，200% 为半速。也可按住 Alt 拖动选区最右端。</p>',
+      footer: '<button class="btn btn-quiet">取消</button><button class="btn btn-primary">应用</button>',
+      onMount: ({ element, close }) => {
+        const input = element.querySelector('input');
+        const apply = element.querySelector('.btn-primary');
+        const update = () => {
+          const scale = Number(input.value) / 100;
+          apply.disabled = !(scale > 0 && Number.isFinite(scale * duration));
+          element.querySelector('.hint-box').textContent = apply.disabled ? '请输入大于零的百分比' :
+            duration.toFixed(3) + ' s  →  ' + (duration * scale).toFixed(3) + ' s';
+        };
+        input.onfocus = () => input.select();
+        input.oninput = update;
+        input.onkeydown = e => { if (e.key === 'Enter') apply.click(); };
+        element.querySelector('.btn-quiet').onclick = close;
+        apply.onclick = () => {
+          if (this.changeEventTime(Number(input.value) / 100)?.ok) close();
+        };
+        update();
+      },
+    });
+  }
+
   splitSelectedEvents() {
     const refs = this.selectedEvents();
     if (!refs.length) { this.toast('请选择至少一个关键帧。', 'info', 2000); return; }
@@ -3994,6 +4063,8 @@ export class App {
       case 'event-linear': case 'events-linear': this.applyEasingToSelected('linear'); return;
       case 'event-bezier': case 'events-bezier': this.applyEasingToSelected('bezier'); return;
       case 'open-easing': this.openEasingPicker(); return;
+      case 'event-scale': this.openTimeScale(); return;
+      case 'event-reverse': this.changeEventTime(1, true); return;
       case 'event-split': this.splitSelectedEvents(); return;
       case 'event-duplicate': case 'events-duplicate': this.duplicateSelected(); return;
       case 'event-delete': case 'events-delete':
