@@ -27,6 +27,7 @@ import { readZip, writeZip } from '../core/zip.js';
 import { SceneRuntime } from '../core/runtime.js';
 import { parseNoteSkinArchive, imageMimeForName } from '../core/note-skin.js';
 import { detectBpmFromAudioBuffer } from '../core/bpm-detect.js';
+import { computeSpectrogram } from '../core/spectrum.js';
 
 const PREFS_KEY = 'bpe.prefs.v1';
 const LAST_PROJECT_KEY = 'bpe.last-project.v1';
@@ -89,6 +90,7 @@ const SHORTCUT_GROUPS = [
       ['时间轴上下滚动', '滚轮'],
       ['时间轴前后移动', 'Alt + 滚轮'],
       ['时间轴缩放', 'Ctrl + 滚轮 或 = / -'],
+      ['切换顶部音轨 / 频谱', '音频栏模式按钮'],
       ['调整 Hold 时长', '拖动尾部手柄'],
     ],
   },
@@ -100,6 +102,10 @@ const SHORTCUT_GROUPS = [
       ['返回选择工具', 'Esc'],
       ['取消选择', 'F2'],
       ['方向键微调', '← → ↑ ↓'],
+      ['选择模式中键平移查看器', '按住中键拖动'],
+      ['进入判定线单独时间轴', '单击查看器判定线或图层行'],
+      ['返回全部判定线时间轴', 'Esc 或 ← 全部判定线'],
+      ['时间轴框选', '空白处拖动；Ctrl/⌘+拖动可从任意位置开始'],
     ],
   },
   {
@@ -281,14 +287,15 @@ export class App {
     this.activeProperty = 'moveXEvents';
     this.activeLayers = new Map([[this.chart.judgeLineList[0]._id, 0]]);
     this.expandedLines = new Set([this.chart.judgeLineList[0]._id]);
+    this.timelineFocusLineId = null;
 
     this.view = {
       viewerZoom: 1, viewerPanX: 0, viewerPanY: 0,
-      timelinePxPerSecond: 55, timelineScroll: 0, timelineSnap: '1/4',
+      timelinePxPerSecond: 55, timelineScroll: 0, timelineSnap: '1/4', timelineAudioMode: 'waveform',
     };
 
     this.media = {
-      audioBlob: null, audioName: '', audioBuffer: null, audioDuration: 0, audioPeaks: null,
+      audioBlob: null, audioName: '', audioBuffer: null, audioDuration: 0, audioPeaks: null, audioSpectrum: null,
       backgroundBlob: null, backgroundName: '', backgroundImage: null, backgroundUrl: null,
       backgroundWidth: 0, backgroundHeight: 0,
       noteSkinBlob: null, noteSkinName: '', noteSkin: null,
@@ -336,7 +343,7 @@ export class App {
     this.timeline = new TimelineView({
       canvas: this.els.trackCanvas, ruler: this.els.rulerCanvas,
       scrollContainer: this.els.trackScroll, scrollbar: this.els.timelineHScroll,
-      thumb: this.els.timelineHThumb, app: this,
+      thumb: this.els.timelineHThumb, audioCanvas: this.els.audioTrackCanvas, app: this,
     });
     this.graph = new GraphEditor(this.els.graphCanvas, this);
     this.graphCanvas = this.els.graphCanvas;
@@ -410,6 +417,13 @@ export class App {
       trackCanvas: $id('trackCanvas'),
       timelineHScroll: $id('timelineHScroll'),
       timelineHThumb: $id('timelineHThumb'),
+      audioTrackCanvas: $id('audioTrackCanvas'),
+      audioTrackName: $id('audioTrackName'),
+      audioModeButtons: [...document.querySelectorAll('[data-timeline-audio-mode]')],
+      trackListHead: $id('trackListHead'),
+      trackListHeadTitle: $id('trackListHeadTitle'),
+      trackListHeadType: $id('trackListHeadType'),
+      btnTimelineFocusBack: $id('btnTimelineFocusBack'),
       graphEditor: $id('graphEditor'),
       graphInfo: $id('graphInfo'),
       graphCanvas: $id('graphCanvas'),
@@ -568,7 +582,7 @@ export class App {
 
       this.media = {
         audioBlob: mediaRecord?.audioBlob ?? null, audioName: record.audioName || '',
-        audioBuffer: null, audioDuration: Number(record.audioDuration) || 0, audioPeaks: null,
+        audioBuffer: null, audioDuration: Number(record.audioDuration) || 0, audioPeaks: null, audioSpectrum: null,
         backgroundBlob: mediaRecord?.backgroundBlob ?? null, backgroundName: record.backgroundName || '',
         backgroundImage: null, backgroundUrl: null, backgroundWidth: 0, backgroundHeight: 0,
         noteSkinBlob: mediaRecord?.noteSkinBlob ?? null, noteSkinName: record.noteSkinName || '', noteSkin: null,
@@ -579,6 +593,7 @@ export class App {
       this.activeProperty = 'moveXEvents';
       this.activeLayers = new Map();
       this.expandedLines = new Set();
+      this.timelineFocusLineId = null;
       if (this.activeLineId) {
         this.expandedLines.add(this.activeLineId);
         this.activeLayers.set(this.activeLineId, 0);
@@ -605,10 +620,11 @@ export class App {
       const savedView = this.loadView(id);
       this.view = {
         viewerZoom: 1, viewerPanX: 0, viewerPanY: 0,
-        timelinePxPerSecond: 55, timelineScroll: 0, timelineSnap: '1/4',
+        timelinePxPerSecond: 55, timelineScroll: 0, timelineSnap: '1/4', timelineAudioMode: 'waveform',
         ...(savedView ?? {}),
       };
       if (String(this.view.timelineSnap) !== 'off' && !(snapDivision(this.view.timelineSnap) > 0)) this.view.timelineSnap = '1/4';
+      if (!['waveform', 'spectrum'].includes(this.view.timelineAudioMode)) this.view.timelineAudioMode = 'waveform';
       this.view.viewerZoom = clamp(this.view.viewerZoom, 0.25, 8);
       this.view.timelinePxPerSecond = clamp(this.view.timelinePxPerSecond, 8, 500);
 
@@ -629,6 +645,12 @@ export class App {
           this.media.audioBuffer = buffer;
           this.media.audioDuration = buffer.duration;
           this.media.audioPeaks = this.computePeaks(buffer);
+          try {
+            this.media.audioSpectrum = computeSpectrogram(buffer);
+          } catch (error) {
+            console.warn('[bpe] spectrogram generation failed', error);
+            this.media.audioSpectrum = null;
+          }
         } catch (error) {
           console.warn('[bpe] audio decode failed', error);
           this.toast('音乐解码失败，仍可编辑谱面，但播放时没有声音。', 'warn', 4200);
@@ -1436,6 +1458,10 @@ export class App {
     els.btnTimelineZoomOut.addEventListener('click', () => this.zoomTimeline(1 / 1.25));
     els.btnTimelineFit.addEventListener('click', () => this.fitTimeline());
     els.btnCollapseAll.addEventListener('click', () => this.collapseAllLines());
+    els.btnTimelineFocusBack?.addEventListener('click', () => this.clearTimelineFocus());
+    els.audioModeButtons.forEach(button => button.addEventListener('click', () => {
+      this.setTimelineAudioMode(button.dataset.timelineAudioMode);
+    }));
     els.graphActions.forEach(button => button.addEventListener('click', () => {
       const action = button.dataset.graphAction;
       this.dispatchAction(action === 'linear' ? 'event-linear' : action === 'ease' ? 'event-easy-ease' : 'event-bezier');
@@ -1687,6 +1713,32 @@ export class App {
   updateAudioUI() {
     const duration = this.media.audioBuffer ? this.media.audioDuration : (this.media.audioBlob ? this.media.audioDuration : 0);
     this.els.statusAudio.innerHTML = `<span class="status-dot ${duration ? '' : 'is-quiet'}"></span><span>${duration ? `音频 ${formatNumber(duration, 2)}s` : '无音频'}</span>`;
+    const available = Boolean(this.media.audioBuffer);
+    const mode = this.view?.timelineAudioMode === 'spectrum' ? 'spectrum' : 'waveform';
+    if (this.els.audioTrackName) {
+      const label = available
+        ? (this.media.audioName || '未命名音频')
+        : (this.media.audioName ? `${this.media.audioName}（不可用）` : '未导入音乐');
+      this.els.audioTrackName.textContent = label;
+      this.els.audioTrackName.title = available
+        ? `${label} · ${formatNumber(this.media.audioDuration, 2)} 秒`
+        : '通过 文件 → 导入音乐 添加当前项目的音乐';
+    }
+    for (const button of this.els.audioModeButtons ?? []) {
+      const active = button.dataset.timelineAudioMode === mode;
+      button.disabled = !available;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-pressed', String(active));
+    }
+  }
+
+  setTimelineAudioMode(mode) {
+    if (!['waveform', 'spectrum'].includes(mode)) return;
+    if (!this.media.audioBuffer || this.view.timelineAudioMode === mode) return;
+    this.view.timelineAudioMode = mode;
+    this.updateAudioUI();
+    this.invalidateTimeline();
+    this.saveViewSoon();
   }
 
   updateInspectorTabs() {
@@ -1718,6 +1770,19 @@ export class App {
       const selectedEvents = this.selection.kind === 'events' ? this.selection.eventIds.size : 0;
       this.els.btnSplitEvent.disabled = selectedEvents === 0;
     }
+    const focusIndex = this.timelineFocusLineId ? findLineIndexById(this.chart, this.timelineFocusLineId) : -1;
+    const focusedLine = focusIndex >= 0 ? this.chart.judgeLineList[focusIndex] : null;
+    if (this.els.btnTimelineFocusBack) {
+      this.els.btnTimelineFocusBack.hidden = !focusedLine;
+      this.els.btnTimelineFocusBack.title = focusedLine ? `退出「${focusedLine.Name}」的单线时间轴 (Esc)` : '退出单线时间轴';
+    }
+    if (this.els.trackListHead) this.els.trackListHead.classList.toggle('is-focused', Boolean(focusedLine));
+    if (this.els.trackListHeadTitle) this.els.trackListHeadTitle.textContent = focusedLine ? focusedLine.Name : '名称';
+    if (this.els.trackListHeadType) this.els.trackListHeadType.textContent = focusedLine ? '单线' : '类型';
+    if (this.els.timelineTabName) {
+      const baseName = this.chart?.META?.name || '未命名谱面';
+      this.els.timelineTabName.textContent = focusedLine ? `${baseName} · ${focusedLine.Name}` : baseName;
+    }
   }
 
   updatePlaybackButtons() {
@@ -1734,6 +1799,7 @@ export class App {
 
   renderAll() {
     this.ensureActiveLine();
+    this.ensureTimelineFocus();
     this.pruneSelection();
     this.renderProjectPanel();
     this.renderTrackList();
@@ -2124,9 +2190,45 @@ export class App {
     return line;
   }
 
-  selectLine(lineId, { preserveNotes = false, preserveEvents = false } = {}) {
+  ensureTimelineFocus() {
+    if (!this.timelineFocusLineId) return;
+    if (findLineIndexById(this.chart, this.timelineFocusLineId) < 0) {
+      this.timelineFocusLineId = null;
+      return;
+    }
+    // The focused timeline follows normal selection changes so the visible
+    // rows never point at a different line than the active inspector.
+    if (this.activeLineId && findLineIndexById(this.chart, this.activeLineId) >= 0) {
+      this.timelineFocusLineId = this.activeLineId;
+    }
+    this.expandedLines.add(this.timelineFocusLineId);
+  }
+
+  focusLineTimeline(lineId) {
+    if (findLineIndexById(this.chart, lineId) < 0) return;
+    this.selectLine(lineId, { focusTimeline: true });
+  }
+
+  clearTimelineFocus() {
+    if (!this.timelineFocusLineId) return;
+    this.timelineFocusLineId = null;
+    this.renderTrackList();
+    this.updateTimelineHeader();
+    this.invalidateAll();
+  }
+
+  selectLine(lineId, { preserveNotes = false, preserveEvents = false, focusTimeline = false } = {}) {
     const index = findLineIndexById(this.chart, lineId);
     if (index < 0) return;
+    const focusChanged = focusTimeline && this.timelineFocusLineId !== lineId;
+    if (focusTimeline) {
+      this.timelineFocusLineId = lineId;
+      this.expandedLines.add(lineId);
+      if (focusChanged) {
+        if (this.els.trackScroll) this.els.trackScroll.scrollTop = 0;
+        if (this.els.trackListScroll) this.els.trackListScroll.scrollTop = 0;
+      }
+    }
     this.activeLineId = lineId;
     this.activeLayers.set(lineId, this.activeLayers.get(lineId) ?? 0);
     this.selection.kind = 'line';
@@ -2224,6 +2326,7 @@ export class App {
 
   afterSelectionChange() {
     this.ensureActiveLine();
+    this.ensureTimelineFocus();
     this.pruneSelection();
     this.renderTrackList();
     this.inspector?.render();
@@ -2236,11 +2339,13 @@ export class App {
   getTimelineRows() {
     const rows = [];
     if (!this.chart || !this.tempo) return rows;
+    const focusValid = this.timelineFocusLineId && findLineIndexById(this.chart, this.timelineFocusLineId) >= 0;
     const timelineTypes = [...BASE_EVENT_TYPES, 'scaleXEvents', 'scaleYEvents'];
     for (const [lineIndex, line] of (this.chart.judgeLineList ?? []).entries()) {
       const lineId = line._id;
+      if (focusValid && lineId !== this.timelineFocusLineId) continue;
       const layerIndex = this.activeLayerForLine(lineId);
-      const expanded = this.expandedLines.has(lineId);
+      const expanded = focusValid && lineId === this.timelineFocusLineId ? true : this.expandedLines.has(lineId);
       const factor = Number(line.bpmfactor ?? 1) || 1;
       const secondsFor = event => {
         try {
@@ -2332,9 +2437,10 @@ export class App {
     this.els.trackList.innerHTML = rows.map(row => {
       if (row.kind === 'line') {
         const selected = this.activeLineId === row.lineId;
+        const focused = this.timelineFocusLineId === row.lineId;
         const color = LABEL_COLORS[row.line._label] ?? '#5b8def';
         return `<div class="track-row is-line ${selected ? 'is-selected' : ''}" data-row-kind="line" data-line="${escapeHtml(row.lineId)}">
-          <button type="button" class="row-disclosure" title="${row.expanded ? '折叠层' : '展开层'}" data-action="toggle-expand" data-line="${escapeHtml(row.lineId)}">${icon(row.expanded ? 'chevronDown' : 'chevronRight', 12)}</button>
+          <button type="button" class="row-disclosure" title="${focused ? '单线时间轴保持展开' : row.expanded ? '折叠层' : '展开层'}" data-action="toggle-expand" data-line="${escapeHtml(row.lineId)}" ${focused ? 'disabled' : ''}>${icon(row.expanded ? 'chevronDown' : 'chevronRight', 12)}</button>
           <span class="row-color" style="--row-color:${color}"></span>
           <span class="row-index">${row.lineIndex}</span>
           <span class="row-name" title="${escapeHtml(row.line.Name)}">${escapeHtml(row.line.Name)}</span>
@@ -2403,7 +2509,7 @@ export class App {
     } else if (row.dataset.rowKind === 'notes') {
       this.selectLine(row.dataset.line);
     } else {
-      this.selectLine(row.dataset.line);
+      this.selectLine(row.dataset.line, { focusTimeline: true });
     }
   }
 
@@ -2443,6 +2549,7 @@ export class App {
     this.scene.compile(this.chart, this.tempo, { force: true });
     this.updateDuration();
     this.ensureActiveLine();
+    this.ensureTimelineFocus();
     this.pruneSelection();
     this.refreshPinnedFlags();
     this.clampTimelineAfterChange();
@@ -2818,6 +2925,32 @@ export class App {
     this.activeProperty = first.type;
     if (first.layerIndex >= 0) this.activeLayers.set(first.line._id, first.layerIndex);
     this.expandedLines.add(this.activeLineId);
+    this.afterSelectionChange();
+  }
+
+  selectTimelineEvents(ids, { additive = false } = {}) {
+    const valid = new Set();
+    for (const id of ids) if (findEventById(this.chart, id)) valid.add(id);
+    if (additive && this.selection.kind === 'events') {
+      for (const id of valid) this.selection.eventIds.add(id);
+    } else if (additive && !valid.size) {
+      return;
+    } else {
+      this.selection.eventIds = valid;
+    }
+    if (!this.selection.eventIds.size) {
+      this.clearSelection({ keepActiveLine: true });
+      return;
+    }
+    const first = findEventById(this.chart, this.selection.eventIds.values().next().value);
+    if (!first) return;
+    this.activeLineId = first.line._id;
+    this.selection.kind = 'events';
+    this.selection.noteIds.clear();
+    this.selection.lineId = this.activeLineId;
+    this.activeProperty = first.type;
+    if (first.layerIndex >= 0) this.activeLayers.set(first.line._id, first.layerIndex);
+    this.expandedLines.add(first.line._id);
     this.afterSelectionChange();
   }
 
@@ -4127,6 +4260,7 @@ export class App {
       if (this.menu) { this.closeMenu(); return; }
       if (this.easingPopover) { this.closeEasingPicker(); return; }
       if (this.previewMode) { this.setPreviewMode(false); return; }
+      if (!isEditableTarget(target) && this.timelineFocusLineId) { this.clearTimelineFocus(); return; }
       if (!isEditableTarget(target)) this.setTool('select');
       return;
     }
@@ -4996,12 +5130,19 @@ export class App {
       const blob = file.slice(0, file.size, file.type || mimeForFile(file.name));
       const buffer = await this.decodeAudioBlob(blob);
       const peaks = this.computePeaks(buffer);
+      let spectrum = null;
+      try {
+        spectrum = computeSpectrogram(buffer);
+      } catch (error) {
+        console.warn('[bpe] spectrogram generation failed', error);
+      }
       this.pause();
       this.media.audioBlob = blob;
       this.media.audioName = file.name;
       this.media.audioBuffer = buffer;
       this.media.audioDuration = buffer.duration;
       this.media.audioPeaks = peaks;
+      this.media.audioSpectrum = spectrum;
       this.mediaDirty = true;
       this.syncMediaMeta({ song: file.name });
       this.markDirty();

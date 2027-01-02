@@ -185,12 +185,30 @@ export class Viewer {
     });
     this.canvas.addEventListener('wheel', event => this._wheel(event), { passive: false });
     this.canvas.addEventListener('dblclick', event => this._doubleClick(event));
+    // Keep the browser's middle-button autoscroll from hijacking canvas pan.
+    for (const type of ['mousedown', 'auxclick']) {
+      this.canvas.addEventListener(type, event => {
+        if (event.button === 1) event.preventDefault();
+      });
+    }
   }
 
   _pointerDown(event) {
-    if (event.button !== 0) return;
     const app = this.app;
     if (app.previewMode) return;
+    if (event.button === 1) {
+      if (app.tool !== 'select') return;
+      event.preventDefault();
+      this.canvas.focus?.({ preventScroll: true });
+      this.canvas.setPointerCapture?.(event.pointerId);
+      this.drag = {
+        type: 'pan', pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
+        panX: app.view.viewerPanX, panY: app.view.viewerPanY, moved: false,
+      };
+      this.canvas.classList.add('is-dragging');
+      return;
+    }
+    if (event.button !== 0) return;
     this.canvas.focus?.({ preventScroll: true });
     this.canvas.setPointerCapture?.(event.pointerId);
     const tool = app.tool;
@@ -238,7 +256,7 @@ export class Viewer {
       return;
     }
     if (hit?.type === 'line') {
-      app.selectLine(hit.lineId, { preserveNotes: event.shiftKey });
+      app.selectLine(hit.lineId, { preserveNotes: event.shiftKey, focusTimeline: true });
       const line = app.chart.judgeLineList[hit.lineIndex];
       if (!line || line._locked) {
         this.drag = null;
@@ -405,7 +423,7 @@ export class Viewer {
     if (this.app.previewMode) return;
     const hit = this.pickAt(event.clientX, event.clientY);
     if (hit?.type === 'line') {
-      this.app.selectLine(hit.lineId);
+      this.app.focusLineTimeline(hit.lineId);
     } else if (hit?.type === 'note') {
       this.app.selectNote(hit.noteId, { lineId: hit.lineId });
     }

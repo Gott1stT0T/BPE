@@ -144,10 +144,55 @@ await page.locator('[data-field="line-pin"]').check();
 await page.waitForTimeout(450);
 await shot('pin.png');
 
+// Focused judge-line timeline with the pinned audio row in spectrum mode.
+await page.evaluate(() => {
+  const app = window.BPE.app;
+  app.setCurrentTime(4);
+  app.view.timelinePxPerSecond = 55;
+  app.view.timelineScroll = 0;
+  app.timeline.scrollContainer.scrollTop = 0;
+  app.els.trackListScroll.scrollTop = 0;
+  app.selectLine(app.chart.judgeLineList[0]._id, { focusTimeline: true });
+  app.setTimelineAudioMode('spectrum');
+  app.updateTimelineHeader();
+  app.invalidateTimeline();
+});
+await page.waitForTimeout(550);
+await shot('timeline-focus-spectrum.png');
+
+// In-progress mouse marquee on the note row of that focused timeline.
+const marqueeGesture = await page.evaluate(() => {
+  const app = window.BPE.app;
+  const timeline = app.timeline;
+  const rowIndex = timeline.rows.findIndex(row => row.kind === 'notes' && row.notes.length >= 3);
+  if (rowIndex < 0) return null;
+  const row = timeline.rows[rowIndex];
+  for (let x0 = 8; x0 < timeline.width - 90; x0 += 4) {
+    if (timeline.hitNote(row, x0)) continue;
+    const rect = timeline.canvas.getBoundingClientRect();
+    const y = rowIndex * 28 + 14;
+    return {
+      startX: rect.left + x0, startY: rect.top + y - 8,
+      endX: rect.left + Math.min(timeline.width - 8, x0 + 210), endY: rect.top + y + 8,
+    };
+  }
+  return null;
+});
+if (marqueeGesture) {
+  await page.mouse.move(marqueeGesture.startX, marqueeGesture.startY);
+  await page.mouse.down();
+  await page.mouse.move(marqueeGesture.endX, marqueeGesture.endY, { steps: 8 });
+  await page.waitForTimeout(220);
+  await shot('timeline-marquee.png');
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+}
+
 console.log(JSON.stringify({
   captured: [
     'screenshot.png', 'graph.png', 'library.png', 'preferences.png', 'preview.png',
     'note-timeline.png', 'export.png', 'bpm-detect.png', 'note-skin.png', 'pin.png',
+    'timeline-focus-spectrum.png', 'timeline-marquee.png',
   ],
   errors,
 }, null, 2));
