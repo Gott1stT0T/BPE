@@ -145,13 +145,30 @@
         </div>
         <div class="timeline-main">
           <div class="track-list">
-            <div class="track-list-head"><span>名称</span><span>类型</span></div>
+            <div class="track-list-head" id="trackListHead">
+              <button type="button" class="focus-back-btn" id="btnTimelineFocusBack" title="退出单线时间轴 (Esc)" hidden>← 全部判定线</button>
+              <span id="trackListHeadTitle">名称</span>
+              <span id="trackListHeadType">类型</span>
+            </div>
+            <div class="audio-track-label" aria-label="置顶音频单轨">
+              <div class="audio-track-meta">
+                <span class="audio-track-icon" data-icon="music" data-icon-size="13"></span>
+                <span class="audio-track-name" id="audioTrackName" title="当前项目音乐">未导入音乐</span>
+              </div>
+              <div class="audio-mode-toggle" role="group" aria-label="音频单轨显示模式">
+                <button type="button" class="audio-mode-btn is-active" id="btnAudioModeWaveform" data-timeline-audio-mode="waveform" aria-pressed="true" title="显示音频波形音轨">音轨</button>
+                <button type="button" class="audio-mode-btn" id="btnAudioModeSpectrum" data-timeline-audio-mode="spectrum" aria-pressed="false" title="显示频谱热力图">频谱</button>
+              </div>
+            </div>
             <div class="track-list-scroll" id="trackListScroll"><div id="trackList"></div></div>
             <div class="track-list-foot"></div>
           </div>
           <div class="track-area">
             <canvas id="rulerCanvas" class="ruler-canvas" tabindex="0" aria-label="时间标尺"></canvas>
-            <div class="track-canvas-scroll" id="trackScroll"><canvas id="trackCanvas" tabindex="0" aria-label="事件与音符轨道"></canvas></div>
+            <div class="audio-track-view" aria-label="置顶音频单轨">
+              <canvas id="audioTrackCanvas" aria-label="音频波形与频谱"></canvas>
+            </div>
+            <div class="track-canvas-scroll" id="trackScroll"><canvas id="trackCanvas" tabindex="0" aria-label="事件与音符轨道" title="空白处拖动框选；Ctrl/⌘ + 拖动可从任意位置框选；Shift 加选"></canvas></div>
             <div class="timeline-hscroll" id="timelineHScroll"><div class="timeline-hscroll-thumb" id="timelineHThumb"></div></div>
           </div>
         </div>

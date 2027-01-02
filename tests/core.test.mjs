@@ -17,6 +17,8 @@ import { readFileSync } from 'node:fs';
 import { createDemoChart } from '../src/demo/demo-chart.js';
 import { parseNoteSkinArchive, parseNoteSkinInfo } from '../src/core/note-skin.js';
 import { detectBpmFromSamples } from '../src/core/bpm-detect.js';
+import { fft } from '../src/core/fft.js';
+import { computeSpectrogram } from '../src/core/spectrum.js';
 
 const close = (actual, expected, epsilon = 1e-6) => assert.ok(Math.abs(actual - expected) <= epsilon, `${actual} !≈ ${expected}`);
 
@@ -366,4 +368,60 @@ test('serializing a chart twice does not accumulate private fields', () => {
   const second = serializeChart(normalizeChart(JSON.parse(first)));
   assert.equal(second, first);
   assert.equal(cleanForExport(chart).judgeLineList[0].notes[0]._id, undefined);
+});
+
+test('shared FFT resolves a known frequency bin', () => {
+  const size = 64;
+  const re = new Float64Array(size);
+  const im = new Float64Array(size);
+  const bin = 7;
+  for (let index = 0; index < size; index += 1) re[index] = Math.cos(2 * Math.PI * bin * index / size);
+  fft(re, im);
+  let peak = 0;
+  for (let index = 1; index < size / 2; index += 1) {
+    if (Math.hypot(re[index], im[index]) > Math.hypot(re[peak], im[peak])) peak = index;
+  }
+  assert.equal(peak, bin);
+  close(Math.hypot(re[peak], im[peak]) / size, 0.5, 1e-9);
+});
+
+test('spectrogram maps a pure tone to the expected logarithmic band', () => {
+  const sampleRate = 16000;
+  const samples = new Float32Array(sampleRate);
+  for (let index = 0; index < samples.length; index += 1) {
+    samples[index] = Math.sin(2 * Math.PI * 1000 * index / sampleRate);
+  }
+  const buffer = {
+    sampleRate, length: samples.length, numberOfChannels: 1,
+    getChannelData: () => samples,
+  };
+  const spectrum = computeSpectrogram(buffer, { columns: 64, bands: 32, fftSize: 1024 });
+  assert.equal(spectrum.columns, 64);
+  assert.equal(spectrum.bands, 32);
+  assert.equal(spectrum.data.length, 64 * 32);
+  assert.equal(spectrum.minHz, 30);
+  assert.equal(spectrum.maxHz, 8000);
+  const averages = [];
+  for (let band = 0; band < spectrum.bands; band += 1) {
+    let sum = 0;
+    for (let column = 0; column < spectrum.columns; column += 1) {
+      sum += spectrum.data[column * spectrum.bands + band];
+    }
+    averages.push(sum / spectrum.columns);
+  }
+  const peak = averages.indexOf(Math.max(...averages));
+  assert.ok(peak >= 19 && peak <= 20, `tone peaked at band ${peak}`);
+  assert.ok(spectrum.bandEdges[peak] <= 1000 && spectrum.bandEdges[peak + 1] >= 1000);
+  assert.ok(averages[peak] > 200);
+  assert.ok(averages[0] < 80);
+});
+
+test('spectrogram keeps silence at zero intensity', () => {
+  const buffer = {
+    sampleRate: 8000, length: 8000, numberOfChannels: 1,
+    getChannelData: () => new Float32Array(8000),
+  };
+  const spectrum = computeSpectrogram(buffer, { columns: 64, bands: 16, fftSize: 512 });
+  assert.equal(spectrum.data.length, 64 * 16);
+  assert.ok(spectrum.data.every(value => value === 0));
 });

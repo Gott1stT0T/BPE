@@ -11,6 +11,7 @@ import {
 
 const ROW_HEIGHT = 28;
 const RULER_HEIGHT = 30;
+const AUDIO_TRACK_HEIGHT = 64;
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
 function readTokens() {
@@ -88,12 +89,37 @@ function diamond(ctx, x, y, radius, fill, stroke = 'rgba(0,0,0,.45)') {
   ctx.restore();
 }
 
+function spectrumColor(strength) {
+  const stops = [
+    [0, [7, 15, 38]],
+    [0.28, [20, 58, 125]],
+    [0.55, [25, 147, 187]],
+    [0.78, [238, 180, 81]],
+    [1, [255, 246, 222]],
+  ];
+  const value = clamp(strength, 0, 1);
+  for (let index = 1; index < stops.length; index += 1) {
+    const [end, color] = stops[index];
+    const [start, previous] = stops[index - 1];
+    if (value > end) continue;
+    const t = (value - start) / (end - start);
+    return [
+      Math.round(previous[0] + (color[0] - previous[0]) * t),
+      Math.round(previous[1] + (color[1] - previous[1]) * t),
+      Math.round(previous[2] + (color[2] - previous[2]) * t),
+    ];
+  }
+  return stops[stops.length - 1][1];
+}
+
 export class TimelineView {
-  constructor({ canvas, ruler, scrollContainer, scrollbar, thumb, app }) {
+  constructor({ canvas, ruler, audioCanvas = null, scrollContainer, scrollbar, thumb, app }) {
     this.canvas = canvas;
     this.ruler = ruler;
+    this.audioCanvas = audioCanvas;
     this.ctx = canvas.getContext('2d');
     this.rulerCtx = ruler.getContext('2d');
+    this.audioCtx = audioCanvas?.getContext('2d') ?? null;
     this.scrollContainer = scrollContainer;
     this.scrollbar = scrollbar;
     this.thumb = thumb;
@@ -101,8 +127,11 @@ export class TimelineView {
     this.dpr = 1;
     this.width = 1;
     this.height = 1;
+    this.audioHeight = AUDIO_TRACK_HEIGHT;
     this.rows = [];
     this.drag = null;
+    this.marquee = null;
+    this._spectrumCache = null;
     this.hoverEventId = null;
     this.manualScrollUntil = 0;
     this.lastDraw = 0;
@@ -173,6 +202,16 @@ export class TimelineView {
       this.ruler.width = Math.round(width * dpr);
       this.ruler.height = Math.round(RULER_HEIGHT * dpr);
     }
+    if (this.audioCanvas && this.audioCtx) {
+      const audioRect = this.audioCanvas.getBoundingClientRect();
+      const audioHeight = Math.max(1, Math.round(audioRect.height || AUDIO_TRACK_HEIGHT));
+      this.audioHeight = audioHeight;
+      if (this.audioCanvas.width !== Math.round(width * dpr) || this.audioCanvas.height !== Math.round(audioHeight * dpr)) {
+        this.audioCanvas.width = Math.round(width * dpr);
+        this.audioCanvas.height = Math.round(audioHeight * dpr);
+      }
+      this.audioCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.rulerCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     // The horizontal scrollbar may be measured before the browser has laid it
@@ -196,6 +235,18 @@ export class TimelineView {
   _eventPoint(event, target) {
     const rect = target.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top, rect };
+  }
+
+  _startMarquee(event, point, row, clickAction) {
+    this.marquee = {
+      x0: point.x, y0: point.y, x1: point.x, y1: point.y,
+      kind: row.kind, additive: event.shiftKey, pointerId: event.pointerId,
+    };
+    this.drag = {
+      type: 'marquee', pointerId: event.pointerId,
+      startX: event.clientX, startY: event.clientY, moved: false,
+      clickAction, row,
+    };
   }
 
   _pointerDown(event, area) {
@@ -232,13 +283,20 @@ export class TimelineView {
     if (!row) return;
     const time = this.timeAtX(point.x);
     if (row.kind === 'line') {
-      this.app.selectLine(row.lineId);
+      this.app.selectLine(row.lineId, { focusTimeline: true });
       return;
     }
     if (row.kind === 'notes') {
       const hit = this.hitNote(row, point.x);
+      // Ctrl/Cmd starts a marquee even over an existing note, so a dense
+      // lane never prevents selecting a time range. A plain press on empty
+      // space keeps the old click-to-clear behaviour once released.
+      if (event.ctrlKey || event.metaKey) {
+        this._startMarquee(event, point, row, 'none');
+        return;
+      }
       if (!hit) {
-        this.app.clearSelection({ keepActiveLine: true });
+        this._startMarquee(event, point, row, 'clear-notes');
         return;
       }
       this.app.selectNote(hit.note._id, { toggle: event.shiftKey, lineId: row.lineId });
@@ -280,8 +338,12 @@ export class TimelineView {
         }
       }
       const hit = this.hitEvent(row, point.x);
+      if (event.ctrlKey || event.metaKey) {
+        this._startMarquee(event, point, row, 'none');
+        return;
+      }
       if (!hit) {
-        this.app.focusTrack(row.lineId, row.type, row.layerIndex);
+        this._startMarquee(event, point, row, 'focus-track');
         return;
       }
       this.app.selectEvent(hit.event._id, {
@@ -311,6 +373,17 @@ export class TimelineView {
     }
     if (drag.type?.startsWith('work-')) {
       this._moveWorkArea(event, drag);
+      return;
+    }
+    if (drag.type === 'marquee') {
+      if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 3) return;
+      drag.moved = true;
+      const point = this._eventPoint(event, this.canvas);
+      if (this.marquee) {
+        this.marquee.x1 = point.x;
+        this.marquee.y1 = point.y;
+      }
+      this.app.invalidateTimeline();
       return;
     }
     if (Math.abs(event.clientX - drag.startX) < 1 && !drag.moved) return;
@@ -383,6 +456,33 @@ export class TimelineView {
     const drag = this.drag;
     this.drag = null;
     if (!drag) return;
+    if (drag.type === 'marquee') {
+      const marquee = this.marquee;
+      this.marquee = null;
+      if (!drag.moved) {
+        if (!cancelled && drag.clickAction === 'clear-notes') {
+          this.app.clearSelection({ keepActiveLine: true });
+        } else if (!cancelled && drag.clickAction === 'focus-track') {
+          this.app.focusTrack(drag.row.lineId, drag.row.type, drag.row.layerIndex);
+        }
+        this.app.invalidateTimeline();
+        return;
+      }
+      if (!cancelled && marquee) {
+        const x0 = Math.min(marquee.x0, marquee.x1);
+        const y0 = Math.min(marquee.y0, marquee.y1);
+        const x1 = Math.max(marquee.x0, marquee.x1);
+        const y1 = Math.max(marquee.y0, marquee.y1);
+        const ids = this.marqueeIds(marquee.kind, x0, y0, x1, y1);
+        if (marquee.kind === 'notes') {
+          if (!(marquee.additive && !ids.length)) this.app.selectNotes(ids, { additive: marquee.additive });
+        } else if (marquee.kind === 'property') {
+          this.app.selectTimelineEvents(ids, { additive: marquee.additive });
+        }
+      }
+      this.app.invalidateTimeline();
+      return;
+    }
     if (drag.type === 'seek' || drag.type?.startsWith('work-')) {
       this.app.saveViewSoon();
       this.app.invalidateTimeline();
@@ -554,6 +654,29 @@ export class TimelineView {
     return null;
   }
 
+  marqueeIds(kind, x0, y0, x1, y1) {
+    const ids = new Set();
+    for (const [rowIndex, row] of this.rows.entries()) {
+      const top = rowIndex * ROW_HEIGHT;
+      const bottom = top + ROW_HEIGHT;
+      if (y1 < top || y0 > bottom) continue;
+      if (kind === 'notes' && row.kind === 'notes') {
+        for (const note of row.notes ?? []) {
+          const left = this.px(Math.min(note.startSeconds, note.endSeconds));
+          const right = this.px(Math.max(note.startSeconds, note.endSeconds));
+          if (right + 3 >= x0 && left - 3 <= x1) ids.add(note.raw._id);
+        }
+      } else if (kind === 'property' && row.kind === 'property') {
+        for (const entry of row.events ?? []) {
+          const left = this.px(Math.min(entry.startSeconds, entry.endSeconds));
+          const right = this.px(Math.max(entry.startSeconds, entry.endSeconds));
+          if (right + 2 >= x0 && left - 2 <= x1) ids.add(entry.event._id);
+        }
+      }
+    }
+    return [...ids];
+  }
+
   _scrollDown(event) {
     if (event.button !== 0) return;
     this.layout();
@@ -609,7 +732,6 @@ export class TimelineView {
 
     this.drawTrackBackground(ctx, tokens);
     this.drawGrid(ctx, tokens);
-    this.drawWaveform(ctx);
     this.drawRows(ctx, tokens);
     this.drawWorkAreaInTracks(ctx, tokens);
     this.drawPlayheadTracks(ctx, tokens);
@@ -625,7 +747,9 @@ export class TimelineView {
       ctx.fillText(scale > 0 ? (scale * 100).toFixed(1) + '%' : '×', Math.max(4, Math.min(x + 5, this.width - 72)), this.app.els.trackScroll.scrollTop + 16);
       ctx.restore();
     }
+    this.drawMarquee(ctx, tokens);
     this.drawRuler(tokens);
+    this.drawAudioTrack(tokens);
     this.updateScrollbar();
   }
 
@@ -684,28 +808,193 @@ export class TimelineView {
     ctx.restore();
   }
 
-  drawWaveform(ctx) {
+  drawMarquee(ctx, tokens) {
+    const marquee = this.marquee;
+    if (!marquee) return;
+    const left = Math.min(marquee.x0, marquee.x1);
+    const top = Math.min(marquee.y0, marquee.y1);
+    const width = Math.max(1, Math.abs(marquee.x1 - marquee.x0));
+    const height = Math.max(1, Math.abs(marquee.y1 - marquee.y0));
+    ctx.save();
+    ctx.fillStyle = rgba(tokens.accent, 0.13);
+    ctx.fillRect(left, top, width, height);
+    ctx.strokeStyle = rgba(tokens.accent, 0.95);
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 3]);
+    ctx.strokeRect(left + 0.5, top + 0.5, width, height);
+    ctx.restore();
+  }
+
+  drawAudioTrack(tokens = readTokens()) {
+    if (!this.audioCtx || !this.audioCanvas) return;
     const app = this.app;
+    const ctx = this.audioCtx;
+    const width = this.width;
+    const height = this.audioHeight;
+    const view = app.view;
+    const duration = Number(app.media.audioDuration) || 0;
     const peaks = app.media.audioPeaks;
-    if (!peaks || !peaks.length || app.media.audioDuration <= 0) return;
+    const spectrum = app.media.audioSpectrum;
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = tokens.panel;
+    ctx.fillRect(0, 0, width, height);
+    this.drawAudioGrid(ctx, tokens, width, height);
+    this.drawAudioWorkArea(ctx, tokens, width, height);
+    if (!app.media.audioBuffer || !(duration > 0)) {
+      ctx.font = '10px Inter, "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillStyle = rgba(tokens.dim, 0.72);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('未导入音乐  ·  文件 → 导入音乐', 12, height / 2);
+      this.drawAudioPlayhead(ctx, tokens, width, height);
+      return;
+    }
+    const mode = view.timelineAudioMode === 'spectrum' ? 'spectrum' : 'waveform';
+    if (mode === 'spectrum' && spectrum?.data?.length) {
+      const cache = this.ensureSpectrumCache(spectrum);
+      if (cache) {
+        const start = Math.max(0, view.timelineScroll);
+        const end = Math.min(spectrum.duration ?? duration, view.timelineScroll + this.visibleSeconds);
+        if (end > start) {
+          const sourceX = (start / (spectrum.duration || duration)) * spectrum.columns;
+          const sourceWidth = ((end - start) / (spectrum.duration || duration)) * spectrum.columns;
+          ctx.save();
+          ctx.imageSmoothingEnabled = true;
+          ctx.globalAlpha = 0.95;
+          ctx.drawImage(
+            cache, sourceX, 0, Math.max(0.01, sourceWidth), spectrum.bands,
+            this.px(start), 0, (end - start) * view.timelinePxPerSecond, height,
+          );
+          ctx.restore();
+        }
+      }
+    } else if (peaks?.length) {
+      this.drawAudioWaveform(ctx, peaks, duration, tokens, width, height);
+    } else {
+      ctx.font = '10px Inter, "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillStyle = rgba(tokens.dim, 0.72);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(mode === 'spectrum' ? '频谱不可用' : '音轨不可用', 12, height / 2);
+    }
+    this.drawAudioPlayhead(ctx, tokens, width, height);
+  }
+
+  drawAudioGrid(ctx, tokens, width, height) {
+    const app = this.app;
     const view = app.view;
     const start = view.timelineScroll;
-    const end = start + this.visibleSeconds;
-    const peaksPerSecond = peaks.length / app.media.audioDuration;
+    const end = start + width / view.timelinePxPerSecond;
+    const timeStep = view.timelinePxPerSecond >= 90 ? 1 : view.timelinePxPerSecond >= 40 ? 2 : view.timelinePxPerSecond >= 18 ? 4 : 8;
     ctx.save();
-    ctx.globalAlpha = 0.12;
-    ctx.fillStyle = '#9fc7ff';
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = rgba(tokens.text, 0.055);
+    for (let time = Math.ceil(start / timeStep) * timeStep; time <= end; time += timeStep) {
+      const x = Math.round((time - start) * view.timelinePxPerSecond) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, height);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = rgba(tokens.border, 0.75);
+    ctx.beginPath();
+    ctx.moveTo(0, Math.round(height / 2) + 0.5);
+    ctx.lineTo(width, Math.round(height / 2) + 0.5);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  drawAudioWorkArea(ctx, tokens, width, height) {
+    const app = this.app;
+    const startX = this.px(app.workArea.start);
+    const endX = this.px(app.workArea.end);
+    const left = Math.max(0, startX);
+    const right = Math.min(width, endX);
+    if (right <= left) return;
+    ctx.save();
+    ctx.fillStyle = rgba(tokens.accent, 0.045);
+    ctx.fillRect(left, 0, right - left, height);
+    ctx.strokeStyle = rgba(tokens.accent, 0.4);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(Math.round(startX) + 0.5, 0);
+    ctx.lineTo(Math.round(startX) + 0.5, height);
+    ctx.moveTo(Math.round(endX) - 0.5, 0);
+    ctx.lineTo(Math.round(endX) - 0.5, height);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  drawAudioWaveform(ctx, peaks, duration, tokens, width, height) {
+    const view = this.app.view;
+    const peaksPerSecond = peaks.length / duration;
+    const centerY = height / 2;
     const step = 2;
-    for (let x = 0; x < this.width; x += step) {
-      const time = start + x / view.timelinePxPerSecond;
+    ctx.save();
+    ctx.fillStyle = rgba(tokens.accent, 0.78);
+    for (let x = 0; x < width; x += step) {
+      const time = view.timelineScroll + x / view.timelinePxPerSecond;
+      if (time < 0 || time > duration) continue;
       const index = Math.floor(time * peaksPerSecond);
       if (index < 0 || index >= peaks.length) continue;
-      const amplitude = peaks[index];
-      const height = Math.max(1, amplitude * this.height * 0.8);
-      ctx.fillRect(x, (this.height - height) / 2, step - 0.5, height);
+      const barHeight = Math.max(1, peaks[index] * height * 0.78);
+      ctx.fillRect(x, centerY - barHeight / 2, step - 0.5, barHeight);
     }
     ctx.restore();
-    if (start > 1e6) void end;
+  }
+
+  ensureSpectrumCache(spectrum) {
+    if (this._spectrumCache
+      && this._spectrumCache.source === spectrum.data
+      && this._spectrumCache.columns === spectrum.columns
+      && this._spectrumCache.bands === spectrum.bands) return this._spectrumCache.canvas;
+    const { columns, bands, data } = spectrum;
+    if (!(columns > 0) || !(bands > 0) || typeof document === 'undefined') return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = columns;
+    canvas.height = bands;
+    const cacheCtx = canvas.getContext('2d');
+    if (!cacheCtx) return null;
+    const image = cacheCtx.createImageData(columns, bands);
+    const pixels = image.data;
+    for (let column = 0; column < columns; column += 1) {
+      for (let band = 0; band < bands; band += 1) {
+        const value = data[column * bands + band];
+        if (!value) continue;
+        const strength = value / 255;
+        const [red, green, blue] = spectrumColor(strength);
+        const row = bands - 1 - band;
+        const offset = (row * columns + column) * 4;
+        pixels[offset] = red;
+        pixels[offset + 1] = green;
+        pixels[offset + 2] = blue;
+        pixels[offset + 3] = Math.min(255, Math.round(255 * Math.pow(strength, 0.55)));
+      }
+    }
+    cacheCtx.putImageData(image, 0, 0);
+    this._spectrumCache = { source: data, columns, bands, canvas };
+    return canvas;
+  }
+
+  drawAudioPlayhead(ctx, tokens, width, height) {
+    const x = this.px(this.app.currentTime);
+    if (x < -1 || x > width + 1) return;
+    ctx.save();
+    ctx.strokeStyle = tokens.playhead;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x + 0.5, 0);
+    ctx.lineTo(x + 0.5, height);
+    ctx.stroke();
+    ctx.fillStyle = tokens.playhead;
+    ctx.beginPath();
+    ctx.moveTo(x - 4, 0);
+    ctx.lineTo(x + 4, 0);
+    ctx.lineTo(x, 5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
   }
 
   drawRows(ctx, tokens) {

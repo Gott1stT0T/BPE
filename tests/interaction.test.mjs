@@ -112,3 +112,34 @@ test('rotated Hold tail moves independently from head and position', () => {
   assert.equal(beatValue(note.startTime), 2);
   assert.equal(note.positionX, 200);
 });
+
+test('middle-button dragging pans the viewer only in Select mode', () => {
+  const note = createNote(1, 2, 200);
+  const v = viewer(note);
+  v.app.tool = 'select';
+  v.app.view = { viewerPanX: 10, viewerPanY: 20 };
+  v.app.saveViewSoon = noop;
+  let prevented = false;
+  const middle = {
+    button: 1, pointerId: 7, clientX: 100, clientY: 120,
+    preventDefault() { prevented = true; },
+  };
+  v._pointerDown(middle);
+  assert.equal(prevented, true);
+  assert.equal(v.drag.type, 'pan');
+  assert.equal(v.drag.panX, 10);
+  v._pointerMove({ clientX: 140, clientY: 150 });
+  assert.equal(v.app.view.viewerPanX, 50);
+  assert.equal(v.app.view.viewerPanY, 50);
+  assert.equal(v.drag.moved, true);
+  v._pointerUp({});
+  assert.equal(v.drag, null);
+  assert.equal(v.app.tool, 'select');
+
+  const placing = viewer(createNote(1, 2, 200));
+  placing.app.tool = 'hold';
+  placing.app.view = { viewerPanX: 0, viewerPanY: 0 };
+  placing._pointerDown({ ...middle, pointerId: 8 });
+  assert.equal(placing.drag ?? null, null);
+  assert.equal(placing.app.view.viewerPanX, 0);
+});
